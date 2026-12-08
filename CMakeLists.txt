@@ -1,4 +1,4 @@
-cmake_minimum_required(VERSION 3.16)
+cmake_minimum_required(VERSION 3.18)
 
 project(
   bubblewrap
@@ -90,27 +90,51 @@ endif()
 
 configure_file(config.h.in config.h @ONLY)
 
-add_executable(
-  bwrap
-  cli/main.c
+# Everything except the command line front end lives in libbwrap, so that
+# embedders (and the tests) can link it without the CLI. The sources are
+# compiled once into an object library and packaged both as a static library
+# (for the self-contained command line tool) and as a shared one (for
+# embedders such as the Python module).
+add_library(bwrap_objects OBJECT
   src/bwrap-engine.c
   src/bwrap-options.c
+  src/bwrap-spawn.c
   bind-mount.c
   network.c
   utils.c
 )
-target_include_directories(bwrap PRIVATE
+set_target_properties(bwrap_objects PROPERTIES POSITION_INDEPENDENT_CODE ON)
+target_include_directories(bwrap_objects PUBLIC
   ${CMAKE_CURRENT_BINARY_DIR}
   ${CMAKE_CURRENT_SOURCE_DIR}
   ${CMAKE_CURRENT_SOURCE_DIR}/include
   ${CMAKE_CURRENT_SOURCE_DIR}/src
 )
-target_compile_definitions(bwrap PRIVATE _GNU_SOURCE)
-target_compile_options(bwrap PRIVATE ${BWRAP_WARNINGS})
-target_link_libraries(bwrap PRIVATE PkgConfig::LIBCAP)
-if(TARGET PkgConfig::SELINUX)
-  target_link_libraries(bwrap PRIVATE PkgConfig::SELINUX)
-endif()
+target_compile_definitions(bwrap_objects PUBLIC _GNU_SOURCE)
+target_compile_options(bwrap_objects PRIVATE ${BWRAP_WARNINGS})
+
+add_library(bwrap_static STATIC $<TARGET_OBJECTS:bwrap_objects>)
+add_library(bwrap_shared SHARED $<TARGET_OBJECTS:bwrap_objects>)
+foreach(bwrap_library bwrap_static bwrap_shared)
+  set_target_properties(${bwrap_library} PROPERTIES OUTPUT_NAME bwrap)
+  target_include_directories(${bwrap_library} PUBLIC
+    ${CMAKE_CURRENT_BINARY_DIR}
+    ${CMAKE_CURRENT_SOURCE_DIR}
+    ${CMAKE_CURRENT_SOURCE_DIR}/include
+    ${CMAKE_CURRENT_SOURCE_DIR}/src
+  )
+  target_compile_definitions(${bwrap_library} PUBLIC _GNU_SOURCE)
+  target_link_libraries(${bwrap_library} PUBLIC PkgConfig::LIBCAP)
+  if(TARGET PkgConfig::SELINUX)
+    target_link_libraries(${bwrap_library} PUBLIC PkgConfig::SELINUX)
+  endif()
+endforeach()
+
+# The command line tool is a thin client over libbwrap, linked statically so
+# that the installed binary stays self-contained (it may be installed setuid
+# and re-executed through /proc/self/exe).
+add_executable(bwrap cli/main.c)
+target_link_libraries(bwrap PRIVATE bwrap_static)
 install(TARGETS bwrap RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR})
 
 # The man page is built from DocBook XML, which needs the Docbook XSL
@@ -205,22 +229,35 @@ if(BWRAP_ZSH_COMPLETION)
   install(FILES completions/zsh/_bwrap DESTINATION ${BWRAP_ZSH_COMPLETION_DIR})
 endif()
 
+option(BWRAP_PYTHON_MODULE "Build the Python extension module" ON)
+find_package(Python3 COMPONENTS Interpreter Development.Module)
+if(BWRAP_PYTHON_MODULE AND Python3_Interpreter_FOUND AND Python3_Development.Module_FOUND)
+  add_library(bwrap_python MODULE python/bwrapmodule.c)
+  set_target_properties(bwrap_python PROPERTIES
+    PREFIX ""
+    SUFFIX ".so"
+    OUTPUT_NAME bwrap
+    LIBRARY_OUTPUT_DIRECTORY ${CMAKE_CURRENT_BINARY_DIR}/python
+  )
+  target_link_libraries(bwrap_python PRIVATE bwrap_shared Python3::Module)
+elseif(BWRAP_PYTHON_MODULE)
+  message(STATUS "Python development files not found, the Python module is disabled")
+endif()
+
 if(BWRAP_TESTS)
   enable_testing()
 
-  add_executable(test-utils tests/test-utils.c utils.c)
+  add_executable(test-utils tests/test-utils.c)
   add_executable(try-syscall tests/try-syscall.c)
-  foreach(test_target test-utils try-syscall)
-    target_include_directories(${test_target} PRIVATE
-      ${CMAKE_CURRENT_BINARY_DIR} ${CMAKE_CURRENT_SOURCE_DIR})
-    target_compile_definitions(${test_target} PRIVATE _GNU_SOURCE)
+  add_executable(test-libbwrap tests/test-libbwrap.c)
+  foreach(test_target test-utils try-syscall test-libbwrap)
+    target_include_directories(${test_target} PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
     target_compile_options(${test_target} PRIVATE ${BWRAP_WARNINGS})
     set_target_properties(${test_target} PROPERTIES
       RUNTIME_OUTPUT_DIRECTORY ${CMAKE_CURRENT_BINARY_DIR}/tests)
   endforeach()
-  if(TARGET PkgConfig::SELINUX)
-    target_link_libraries(test-utils PRIVATE PkgConfig::SELINUX)
-  endif()
+  target_link_libraries(test-utils PRIVATE bwrap_static)
+  target_link_libraries(test-libbwrap PRIVATE bwrap_static)
 
   find_program(BASH_PROGRAM bash REQUIRED)
   if(BWRAP_PYTHON STREQUAL "")
@@ -238,6 +275,7 @@ if(BWRAP_TESTS)
   )
 
   add_test(NAME test-utils COMMAND test-utils)
+  add_test(NAME test-libbwrap COMMAND test-libbwrap)
   set(script_tests
     test-run.sh
     test-seccomp.py
@@ -255,4 +293,14 @@ if(BWRAP_TESTS)
   endforeach()
   set_tests_properties(test-utils ${script_tests} PROPERTIES
     ENVIRONMENT "${test_environment}")
+
+  # The Python extension is optional: without Python development files the
+  # module and its test are simply not built.
+  if(TARGET bwrap_python)
+    add_test(NAME test_libbwrap.py
+      COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_libbwrap.py)
+    set_tests_properties(test_libbwrap.py PROPERTIES
+      ENVIRONMENT "PYTHONPATH=$<TARGET_FILE_DIR:bwrap_python>")
+  endif()
 endif()
+

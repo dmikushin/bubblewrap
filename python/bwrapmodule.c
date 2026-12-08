@@ -1,0 +1,1306 @@
+/* Python bindings for libbwrap
+ * Copyright (C) 2016 Alexander Larsson
+ * SPDX-License-Identifier: LGPL-2.0-or-later
+ *
+ * This program is free software; you can redistribute it and/or
+ * modify it under the terms of the GNU Lesser General Public
+ * License as published by the Free Software Foundation; either
+ * version 2 of the License, or (at your option) any later version.
+ *
+ * This library is distributed in the hope that it will be useful,
+ * but WITHOUT ANY WARRANTY; without even the implied warranty of
+ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the GNU
+ * Lesser General Public License for more details.
+ *
+ * You should have received a copy of the GNU Lesser General Public
+ * License along with this library. If not, see <http://www.gnu.org/licenses/>.
+ */
+
+/* Sandboxes are started with bwrap_spawn(), which forks a supervisor
+ * process and returns immediately, so the interpreter stays usable while
+ * the sandbox runs in the background. bwrap_engine_run() is deliberately
+ * not exposed: it takes over the process it runs in. */
+
+#define PY_SSIZE_T_CLEAN
+#include <Python.h>
+
+#include <dirent.h>
+#include <errno.h>
+#include <fcntl.h>
+#include <limits.h>
+#include <poll.h>
+#include <signal.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/syscall.h>
+#include <sys/types.h>
+#include <sys/wait.h>
+#include <time.h>
+#include <unistd.h>
+
+#include "bwrap.h"
+
+/* ------------------------------------------------------------------ */
+/* helpers                                                             */
+/* ------------------------------------------------------------------ */
+
+/* The library hands back malloc()ed messages; they become the text of a
+ * Python exception and are released here. */
+static PyObject *
+raise_lib_error (char       *error,
+                 const char *fallback)
+{
+  PyErr_SetString (PyExc_ValueError, error != NULL ? error : fallback);
+  free (error);
+  return NULL;
+}
+
+static int
+decode_status (int raw)
+{
+  if (WIFEXITED (raw))
+    return WEXITSTATUS (raw);
+  if (WIFSIGNALED (raw))
+    return 128 + WTERMSIG (raw);
+  return -1;
+}
+
+static double
+monotonic_now (void)
+{
+  struct timespec ts;
+
+  clock_gettime (CLOCK_MONOTONIC, &ts);
+  return (double) ts.tv_sec + (double) ts.tv_nsec / 1e9;
+}
+
+/* ------------------------------------------------------------------ */
+/* Options                                                             */
+/* ------------------------------------------------------------------ */
+
+typedef struct
+{
+  PyObject_HEAD
+  bwrap_options *opts;
+} OptionsObject;
+
+static PyTypeObject OptionsType;
+
+static PyObject *
+Options_from_pointer (bwrap_options *opts)
+{
+  OptionsObject *self;
+
+  if (opts == NULL)
+    return PyErr_NoMemory ();
+
+  self = (OptionsObject *) OptionsType.tp_alloc (&OptionsType, 0);
+  if (self == NULL)
+    {
+      bwrap_options_free (opts);
+      return NULL;
+    }
+
+  self->opts = opts;
+  return (PyObject *) self;
+}
+
+static PyObject *
+Options_new (PyTypeObject *type,
+             PyObject     *args,
+             PyObject     *kwargs)
+{
+  OptionsObject *self = (OptionsObject *) type->tp_alloc (type, 0);
+
+  if (self == NULL)
+    return NULL;
+
+  self->opts = bwrap_options_new ();
+  if (self->opts == NULL)
+    {
+      Py_DECREF (self);
+      return PyErr_NoMemory ();
+    }
+
+  return (PyObject *) self;
+}
+
+static void
+Options_dealloc (OptionsObject *self)
+{
+  if (self->opts != NULL)
+    {
+      bwrap_options_free (self->opts);
+      self->opts = NULL;
+    }
+
+  Py_TYPE (self)->tp_free ((PyObject *) self);
+}
+
+static PyObject *
+opt_call (OptionsObject *self,
+          int            rc,
+          char          *error,
+          const char    *what)
+{
+  if (self->opts == NULL)
+    {
+      free (error);
+      PyErr_SetString (PyExc_RuntimeError, "the options object has been closed");
+      return NULL;
+    }
+
+  if (rc != 0)
+    return raise_lib_error (error, what);
+
+  free (error);
+  Py_RETURN_NONE;
+}
+
+/* Turns a Python sequence of strings into a NULL-terminated argv. The
+ * strings stay owned by *keep, which the caller must release. */
+static int
+sequence_to_argv (PyObject        *sequence,
+                  const char    ***argv_out,
+                  int             *argc_out,
+                  PyObject       **keep)
+{
+  PyObject *fast;
+  PyObject **items;
+  const char **argv;
+  Py_ssize_t n, i;
+
+  fast = PySequence_Fast (sequence, "expected a sequence of strings");
+  if (fast == NULL)
+    return -1;
+
+  n = PySequence_Fast_GET_SIZE (fast);
+  items = PySequence_Fast_ITEMS (fast);
+
+  argv = PyMem_Calloc ((size_t) n + 1, sizeof (const char *));
+  if (argv == NULL)
+    {
+      Py_DECREF (fast);
+      PyErr_NoMemory ();
+      return -1;
+    }
+
+  for (i = 0; i < n; i++)
+    {
+      if (!PyUnicode_Check (items[i]))
+        {
+          PyMem_Free (argv);
+          Py_DECREF (fast);
+          PyErr_SetString (PyExc_TypeError, "expected a sequence of strings");
+          return -1;
+        }
+
+      argv[i] = PyUnicode_AsUTF8 (items[i]);
+      if (argv[i] == NULL)
+        {
+          PyMem_Free (argv);
+          Py_DECREF (fast);
+          return -1;
+        }
+    }
+
+  *argv_out = argv;
+  *argc_out = (int) n;
+  *keep = fast;
+  return 0;
+}
+
+#define OPT_SELF_CHECK(self) \
+  do { \
+    if ((self)->opts == NULL) \
+      { \
+        PyErr_SetString (PyExc_RuntimeError, "the options object has been closed"); \
+        return NULL; \
+      } \
+  } while (0)
+
+static PyObject *
+Options_set_program_name (OptionsObject *self,
+                          PyObject      *args)
+{
+  const char *name;
+  char *error = NULL;
+
+  OPT_SELF_CHECK (self);
+
+  if (!PyArg_ParseTuple (args, "s", &name))
+    return NULL;
+
+  return opt_call (self, bwrap_options_set_program_name (self->opts, name, &error),
+                   error, "set_program_name failed");
+}
+
+static PyObject *
+Options_parse_argv (OptionsObject *self,
+                    PyObject      *args)
+{
+  PyObject *sequence;
+  PyObject *keep = NULL;
+  const char **argv = NULL;
+  int argc = 0;
+  char *error = NULL;
+  int rc;
+
+  OPT_SELF_CHECK (self);
+
+  if (!PyArg_ParseTuple (args, "O", &sequence))
+    return NULL;
+
+  if (sequence_to_argv (sequence, &argv, &argc, &keep) != 0)
+    return NULL;
+
+  rc = bwrap_options_parse_argv (self->opts, argc, argv, &error);
+
+  PyMem_Free (argv);
+  Py_DECREF (keep);
+
+  return opt_call (self, rc, error, "parse_argv failed");
+}
+
+static PyObject *
+Options_parse_args_fd (OptionsObject *self,
+                       PyObject      *args)
+{
+  int fd;
+  char *error = NULL;
+
+  OPT_SELF_CHECK (self);
+
+  if (!PyArg_ParseTuple (args, "i", &fd))
+    return NULL;
+
+  return opt_call (self, bwrap_options_parse_args_fd (self->opts, fd, &error),
+                   error, "parse_args_fd failed");
+}
+
+static PyObject *
+Options_set_command (OptionsObject *self,
+                     PyObject      *args)
+{
+  PyObject *sequence;
+  PyObject *keep = NULL;
+  const char **argv = NULL;
+  int argc = 0;
+  char *error = NULL;
+  int rc;
+
+  OPT_SELF_CHECK (self);
+
+  if (!PyArg_ParseTuple (args, "O", &sequence))
+    return NULL;
+
+  if (sequence_to_argv (sequence, &argv, &argc, &keep) != 0)
+    return NULL;
+
+  rc = bwrap_options_set_command (self->opts, argc, argv, &error);
+
+  PyMem_Free (argv);
+  Py_DECREF (keep);
+
+  return opt_call (self, rc, error, "set_command failed");
+}
+
+static PyObject *
+Options_help_requested (OptionsObject *self,
+                        PyObject      *Py_UNUSED (ignored))
+{
+  OPT_SELF_CHECK (self);
+
+  if (bwrap_options_help_requested (self->opts))
+    Py_RETURN_TRUE;
+  Py_RETURN_FALSE;
+}
+
+static PyObject *
+Options_version_requested (OptionsObject *self,
+                           PyObject      *Py_UNUSED (ignored))
+{
+  OPT_SELF_CHECK (self);
+
+  if (bwrap_options_version_requested (self->opts))
+    Py_RETURN_TRUE;
+  Py_RETURN_FALSE;
+}
+
+static PyObject *
+Options_has_command (OptionsObject *self,
+                     PyObject      *Py_UNUSED (ignored))
+{
+  OPT_SELF_CHECK (self);
+
+  if (bwrap_options_has_command (self->opts))
+    Py_RETURN_TRUE;
+  Py_RETURN_FALSE;
+}
+
+static PyObject *
+Options_unshare (OptionsObject *self,
+                 PyObject      *args)
+{
+  unsigned int flags;
+  char *error = NULL;
+
+  OPT_SELF_CHECK (self);
+
+  if (!PyArg_ParseTuple (args, "I", &flags))
+    return NULL;
+
+  return opt_call (self, bwrap_options_unshare (self->opts, flags, &error),
+                   error, "unshare failed");
+}
+
+#define OPTIONS_FD_METHOD(pyname, libname) \
+static PyObject * \
+pyname (OptionsObject *self, \
+        PyObject      *args) \
+{ \
+  int fd; \
+  char *error = NULL; \
+  OPT_SELF_CHECK (self); \
+  if (!PyArg_ParseTuple (args, "i", &fd)) \
+    return NULL; \
+  return opt_call (self, libname (self->opts, fd, &error), error, #libname " failed"); \
+}
+
+OPTIONS_FD_METHOD (Options_set_userns_fd, bwrap_options_set_userns_fd)
+OPTIONS_FD_METHOD (Options_set_userns2_fd, bwrap_options_set_userns2_fd)
+OPTIONS_FD_METHOD (Options_set_pidns_fd, bwrap_options_set_pidns_fd)
+OPTIONS_FD_METHOD (Options_set_sync_fd, bwrap_options_set_sync_fd)
+OPTIONS_FD_METHOD (Options_set_block_fd, bwrap_options_set_block_fd)
+OPTIONS_FD_METHOD (Options_set_userns_block_fd, bwrap_options_set_userns_block_fd)
+OPTIONS_FD_METHOD (Options_set_info_fd, bwrap_options_set_info_fd)
+OPTIONS_FD_METHOD (Options_set_json_status_fd, bwrap_options_set_json_status_fd)
+OPTIONS_FD_METHOD (Options_seccomp_fd, bwrap_options_seccomp_fd)
+OPTIONS_FD_METHOD (Options_add_seccomp_fd, bwrap_options_add_seccomp_fd)
+
+#define OPTIONS_NOARG_METHOD(pyname, libname) \
+static PyObject * \
+pyname (OptionsObject *self, \
+        PyObject      *Py_UNUSED (ignored)) \
+{ \
+  char *error = NULL; \
+  OPT_SELF_CHECK (self); \
+  return opt_call (self, libname (self->opts, &error), error, #libname " failed"); \
+}
+
+OPTIONS_NOARG_METHOD (Options_disable_userns, bwrap_options_disable_userns)
+OPTIONS_NOARG_METHOD (Options_assert_userns_disabled, bwrap_options_assert_userns_disabled)
+OPTIONS_NOARG_METHOD (Options_clearenv, bwrap_options_clearenv)
+OPTIONS_NOARG_METHOD (Options_new_session, bwrap_options_new_session)
+OPTIONS_NOARG_METHOD (Options_die_with_parent, bwrap_options_die_with_parent)
+OPTIONS_NOARG_METHOD (Options_as_pid_1, bwrap_options_as_pid_1)
+
+#define OPTIONS_ONE_STRING_METHOD(pyname, libname) \
+static PyObject * \
+pyname (OptionsObject *self, \
+        PyObject      *args) \
+{ \
+  const char *value; \
+  char *error = NULL; \
+  OPT_SELF_CHECK (self); \
+  if (!PyArg_ParseTuple (args, "s", &value)) \
+    return NULL; \
+  return opt_call (self, libname (self->opts, value, &error), error, #libname " failed"); \
+}
+
+OPTIONS_ONE_STRING_METHOD (Options_set_hostname, bwrap_options_set_hostname)
+OPTIONS_ONE_STRING_METHOD (Options_set_chdir, bwrap_options_set_chdir)
+OPTIONS_ONE_STRING_METHOD (Options_set_exec_label, bwrap_options_set_exec_label)
+OPTIONS_ONE_STRING_METHOD (Options_set_file_label, bwrap_options_set_file_label)
+OPTIONS_ONE_STRING_METHOD (Options_cap_add, bwrap_options_cap_add)
+OPTIONS_ONE_STRING_METHOD (Options_cap_drop, bwrap_options_cap_drop)
+OPTIONS_ONE_STRING_METHOD (Options_lock_file, bwrap_options_lock_file)
+OPTIONS_ONE_STRING_METHOD (Options_unsetenv, bwrap_options_unsetenv)
+
+#define OPTIONS_DEST_METHOD(pyname, libname) \
+static PyObject * \
+pyname (OptionsObject *self, \
+        PyObject      *args) \
+{ \
+  const char *dest; \
+  char *error = NULL; \
+  OPT_SELF_CHECK (self); \
+  if (!PyArg_ParseTuple (args, "s", &dest)) \
+    return NULL; \
+  return opt_call (self, libname (self->opts, dest, &error), error, #libname " failed"); \
+}
+
+OPTIONS_DEST_METHOD (Options_remount_ro, bwrap_options_remount_ro)
+OPTIONS_DEST_METHOD (Options_proc, bwrap_options_proc)
+OPTIONS_DEST_METHOD (Options_dev, bwrap_options_dev)
+OPTIONS_DEST_METHOD (Options_tmpfs, bwrap_options_tmpfs)
+OPTIONS_DEST_METHOD (Options_mqueue, bwrap_options_mqueue)
+OPTIONS_DEST_METHOD (Options_dir, bwrap_options_dir)
+
+#define OPTIONS_BIND_METHOD(pyname, libname) \
+static PyObject * \
+pyname (OptionsObject *self, \
+        PyObject      *args, \
+        PyObject      *kwargs) \
+{ \
+  static char *keywords[] = { "source", "dest", "try", NULL }; \
+  const char *source; \
+  const char *dest; \
+  int try_ = 0; \
+  char *error = NULL; \
+  OPT_SELF_CHECK (self); \
+  if (!PyArg_ParseTupleAndKeywords (args, kwargs, "ss|p", keywords, \
+                                     &source, &dest, &try_)) \
+    return NULL; \
+  return opt_call (self, libname (self->opts, source, dest, try_, &error), \
+                   error, #libname " failed"); \
+}
+
+OPTIONS_BIND_METHOD (Options_bind, bwrap_options_bind)
+OPTIONS_BIND_METHOD (Options_ro_bind, bwrap_options_ro_bind)
+OPTIONS_BIND_METHOD (Options_dev_bind, bwrap_options_dev_bind)
+
+#define OPTIONS_FD_DEST_METHOD(pyname, libname) \
+static PyObject * \
+pyname (OptionsObject *self, \
+        PyObject      *args) \
+{ \
+  int fd; \
+  const char *dest; \
+  char *error = NULL; \
+  OPT_SELF_CHECK (self); \
+  if (!PyArg_ParseTuple (args, "is", &fd, &dest)) \
+    return NULL; \
+  return opt_call (self, libname (self->opts, fd, dest, &error), error, #libname " failed"); \
+}
+
+OPTIONS_FD_DEST_METHOD (Options_file, bwrap_options_file)
+OPTIONS_FD_DEST_METHOD (Options_bind_data, bwrap_options_bind_data)
+OPTIONS_FD_DEST_METHOD (Options_ro_bind_data, bwrap_options_ro_bind_data)
+
+static PyObject *
+Options_symlink (OptionsObject *self,
+                 PyObject      *args)
+{
+  const char *target;
+  const char *dest;
+  char *error = NULL;
+
+  OPT_SELF_CHECK (self);
+
+  if (!PyArg_ParseTuple (args, "ss", &target, &dest))
+    return NULL;
+
+  return opt_call (self, bwrap_options_symlink (self->opts, target, dest, &error),
+                   error, "symlink failed");
+}
+
+static PyObject *
+Options_setenv (OptionsObject *self,
+                PyObject      *args)
+{
+  const char *name;
+  const char *value;
+  char *error = NULL;
+
+  OPT_SELF_CHECK (self);
+
+  if (!PyArg_ParseTuple (args, "ss", &name, &value))
+    return NULL;
+
+  return opt_call (self, bwrap_options_setenv (self->opts, name, value, &error),
+                   error, "setenv failed");
+}
+
+static PyObject *
+Options_set_uid (OptionsObject *self,
+                 PyObject      *args)
+{
+  unsigned long uid;
+  char *error = NULL;
+
+  OPT_SELF_CHECK (self);
+
+  if (!PyArg_ParseTuple (args, "k", &uid))
+    return NULL;
+
+  return opt_call (self, bwrap_options_set_uid (self->opts, (uid_t) uid, &error),
+                   error, "set_uid failed");
+}
+
+static PyObject *
+Options_set_gid (OptionsObject *self,
+                 PyObject      *args)
+{
+  unsigned long gid;
+  char *error = NULL;
+
+  OPT_SELF_CHECK (self);
+
+  if (!PyArg_ParseTuple (args, "k", &gid))
+    return NULL;
+
+  return opt_call (self, bwrap_options_set_gid (self->opts, (gid_t) gid, &error),
+                   error, "set_gid failed");
+}
+
+static PyObject *
+Options_chmod (OptionsObject *self,
+               PyObject      *args)
+{
+  unsigned int perms;
+  const char *path;
+  char *error = NULL;
+
+  OPT_SELF_CHECK (self);
+
+  if (!PyArg_ParseTuple (args, "Is", &perms, &path))
+    return NULL;
+
+  return opt_call (self, bwrap_options_chmod (self->opts, perms, path, &error),
+                   error, "chmod failed");
+}
+
+static PyObject *
+Options_next_perms (OptionsObject *self,
+                    PyObject      *args)
+{
+  unsigned int perms;
+  char *error = NULL;
+
+  OPT_SELF_CHECK (self);
+
+  if (!PyArg_ParseTuple (args, "I", &perms))
+    return NULL;
+
+  return opt_call (self, bwrap_options_next_perms (self->opts, perms, &error),
+                   error, "next_perms failed");
+}
+
+static PyObject *
+Options_next_size (OptionsObject *self,
+                   PyObject      *args)
+{
+  unsigned long long bytes;
+  char *error = NULL;
+
+  OPT_SELF_CHECK (self);
+
+  if (!PyArg_ParseTuple (args, "K", &bytes))
+    return NULL;
+
+  return opt_call (self, bwrap_options_next_size (self->opts, (size_t) bytes, &error),
+                   error, "next_size failed");
+}
+
+static PyMethodDef Options_methods[] = {
+  { "set_program_name", (PyCFunction) Options_set_program_name, METH_VARARGS,
+    "set_program_name(name)\n--\n\nRecord the program name used in diagnostics." },
+  { "parse_argv", (PyCFunction) Options_parse_argv, METH_VARARGS,
+    "parse_argv(argv)\n--\n\nParse leading command line options; the rest becomes the command." },
+  { "parse_args_fd", (PyCFunction) Options_parse_args_fd, METH_VARARGS,
+    "parse_args_fd(fd)\n--\n\nParse NUL-separated arguments read from fd (--args)." },
+  { "set_command", (PyCFunction) Options_set_command, METH_VARARGS,
+    "set_command(argv)\n--\n\nSet the command to run inside the sandbox." },
+  { "help_requested", (PyCFunction) Options_help_requested, METH_NOARGS,
+    "help_requested()\n--\n\nWhether --help was seen while parsing." },
+  { "version_requested", (PyCFunction) Options_version_requested, METH_NOARGS,
+    "version_requested()\n--\n\nWhether --version was seen while parsing." },
+  { "has_command", (PyCFunction) Options_has_command, METH_NOARGS,
+    "has_command()\n--\n\nWhether a command to run has been recorded." },
+  { "unshare", (PyCFunction) Options_unshare, METH_VARARGS,
+    "unshare(flags)\n--\n\nUnshare namespaces; flags are the BWRAP_UNSHARE_* constants." },
+  { "set_userns_fd", (PyCFunction) Options_set_userns_fd, METH_VARARGS, "set_userns_fd(fd)\n--\n\nUse this user namespace." },
+  { "set_userns2_fd", (PyCFunction) Options_set_userns2_fd, METH_VARARGS, "set_userns2_fd(fd)\n--\n\nSwitch to this user namespace after setup." },
+  { "set_pidns_fd", (PyCFunction) Options_set_pidns_fd, METH_VARARGS, "set_pidns_fd(fd)\n--\n\nUse this pid namespace." },
+  { "disable_userns", (PyCFunction) Options_disable_userns, METH_NOARGS, "disable_userns()\n--\n\nDisable further use of user namespaces inside the sandbox." },
+  { "assert_userns_disabled", (PyCFunction) Options_assert_userns_disabled, METH_NOARGS, "assert_userns_disabled()\n--\n\nFail unless user namespaces are disabled inside the sandbox." },
+  { "set_uid", (PyCFunction) Options_set_uid, METH_VARARGS, "set_uid(uid)\n--\n\nCustom uid inside the sandbox." },
+  { "set_gid", (PyCFunction) Options_set_gid, METH_VARARGS, "set_gid(gid)\n--\n\nCustom gid inside the sandbox." },
+  { "set_hostname", (PyCFunction) Options_set_hostname, METH_VARARGS, "set_hostname(name)\n--\n\nCustom hostname inside the sandbox." },
+  { "set_chdir", (PyCFunction) Options_set_chdir, METH_VARARGS, "set_chdir(path)\n--\n\nChange directory inside the sandbox." },
+  { "clearenv", (PyCFunction) Options_clearenv, METH_NOARGS, "clearenv()\n--\n\nUnset all environment variables inside the sandbox." },
+  { "setenv", (PyCFunction) Options_setenv, METH_VARARGS, "setenv(name, value)\n--\n\nSet an environment variable inside the sandbox." },
+  { "unsetenv", (PyCFunction) Options_unsetenv, METH_VARARGS, "unsetenv(name)\n--\n\nUnset an environment variable inside the sandbox." },
+  { "bind", (PyCFunction) (void (*) (void)) Options_bind, METH_VARARGS | METH_KEYWORDS, "bind(source, dest, try=False)\n--\n\nBind mount source on dest." },
+  { "ro_bind", (PyCFunction) (void (*) (void)) Options_ro_bind, METH_VARARGS | METH_KEYWORDS, "ro_bind(source, dest, try=False)\n--\n\nRead-only bind mount source on dest." },
+  { "dev_bind", (PyCFunction) (void (*) (void)) Options_dev_bind, METH_VARARGS | METH_KEYWORDS, "dev_bind(source, dest, try=False)\n--\n\nBind mount source on dest, allowing device access." },
+  { "remount_ro", (PyCFunction) Options_remount_ro, METH_VARARGS, "remount_ro(dest)\n--\n\nRemount dest read-only." },
+  { "proc", (PyCFunction) Options_proc, METH_VARARGS, "proc(dest)\n--\n\nMount a new procfs on dest." },
+  { "dev", (PyCFunction) Options_dev, METH_VARARGS, "dev(dest)\n--\n\nMount a new dev on dest." },
+  { "tmpfs", (PyCFunction) Options_tmpfs, METH_VARARGS, "tmpfs(dest)\n--\n\nMount a new tmpfs on dest." },
+  { "mqueue", (PyCFunction) Options_mqueue, METH_VARARGS, "mqueue(dest)\n--\n\nMount a new mqueue on dest." },
+  { "dir", (PyCFunction) Options_dir, METH_VARARGS, "dir(dest)\n--\n\nCreate a directory at dest." },
+  { "file", (PyCFunction) Options_file, METH_VARARGS, "file(fd, dest)\n--\n\nCopy the contents of fd to dest." },
+  { "bind_data", (PyCFunction) Options_bind_data, METH_VARARGS, "bind_data(fd, dest)\n--\n\nCopy fd into a file bind-mounted on dest." },
+  { "ro_bind_data", (PyCFunction) Options_ro_bind_data, METH_VARARGS, "ro_bind_data(fd, dest)\n--\n\nCopy fd into a read-only file bind-mounted on dest." },
+  { "symlink", (PyCFunction) Options_symlink, METH_VARARGS, "symlink(target, dest)\n--\n\nCreate a symlink at dest pointing to target." },
+  { "chmod", (PyCFunction) Options_chmod, METH_VARARGS, "chmod(perms, path)\n--\n\nChange the permissions of path inside the sandbox." },
+  { "next_perms", (PyCFunction) Options_next_perms, METH_VARARGS, "next_perms(octal_perms)\n--\n\nPermissions of the next file-creating operation." },
+  { "next_size", (PyCFunction) Options_next_size, METH_VARARGS, "next_size(bytes)\n--\n\nSize of the next tmpfs." },
+  { "set_exec_label", (PyCFunction) Options_set_exec_label, METH_VARARGS, "set_exec_label(label)\n--\n\nSELinux exec label." },
+  { "set_file_label", (PyCFunction) Options_set_file_label, METH_VARARGS, "set_file_label(label)\n--\n\nSELinux file label." },
+  { "cap_add", (PyCFunction) Options_cap_add, METH_VARARGS, "cap_add(cap_name)\n--\n\nAdd a capability when running privileged." },
+  { "cap_drop", (PyCFunction) Options_cap_drop, METH_VARARGS, "cap_drop(cap_name)\n--\n\nDrop a capability when running privileged." },
+  { "lock_file", (PyCFunction) Options_lock_file, METH_VARARGS, "lock_file(dest)\n--\n\nTake a lock on dest while the sandbox runs." },
+  { "new_session", (PyCFunction) Options_new_session, METH_NOARGS, "new_session()\n--\n\nCreate a new terminal session." },
+  { "die_with_parent", (PyCFunction) Options_die_with_parent, METH_NOARGS, "die_with_parent()\n--\n\nKill the sandbox when its supervisor dies." },
+  { "as_pid_1", (PyCFunction) Options_as_pid_1, METH_NOARGS, "as_pid_1()\n--\n\nDo not install a reaper process with pid 1." },
+  { "set_sync_fd", (PyCFunction) Options_set_sync_fd, METH_VARARGS, "set_sync_fd(fd)\n--\n\nKeep fd open while the sandbox runs." },
+  { "set_block_fd", (PyCFunction) Options_set_block_fd, METH_VARARGS, "set_block_fd(fd)\n--\n\nBlock on fd until data is available." },
+  { "set_userns_block_fd", (PyCFunction) Options_set_userns_block_fd, METH_VARARGS, "set_userns_block_fd(fd)\n--\n\nBlock on fd until the user namespace is ready." },
+  { "set_info_fd", (PyCFunction) Options_set_info_fd, METH_VARARGS, "set_info_fd(fd)\n--\n\nWrite information about the running sandbox to fd." },
+  { "set_json_status_fd", (PyCFunction) Options_set_json_status_fd, METH_VARARGS, "set_json_status_fd(fd)\n--\n\nWrite sandbox status to fd as JSON documents." },
+  { "seccomp_fd", (PyCFunction) Options_seccomp_fd, METH_VARARGS, "seccomp_fd(fd)\n--\n\nLoad seccomp rules from fd." },
+  { "add_seccomp_fd", (PyCFunction) Options_add_seccomp_fd, METH_VARARGS, "add_seccomp_fd(fd)\n--\n\nLoad additional seccomp rules from fd." },
+  { NULL, NULL, 0, NULL }
+};
+
+static PyTypeObject OptionsType = {
+  PyVarObject_HEAD_INIT (NULL, 0)
+  .tp_name = "bwrap.Options",
+  .tp_doc = "Options()\n--\n\nA description of a sandbox: namespaces, mounts, environment, the command\n"
+            "to run and the file descriptors used to interact with it. Every method\n"
+            "raises ValueError with the library's message instead of terminating\n"
+            "the interpreter.",
+  .tp_basicsize = sizeof (OptionsObject),
+  .tp_itemsize = 0,
+  .tp_flags = Py_TPFLAGS_DEFAULT,
+  .tp_new = Options_new,
+  .tp_dealloc = (destructor) Options_dealloc,
+  .tp_methods = Options_methods,
+};
+
+/* ------------------------------------------------------------------ */
+/* Sandbox                                                             */
+/* ------------------------------------------------------------------ */
+
+typedef struct
+{
+  PyObject_HEAD
+  pid_t    pid;
+  int      reaped;
+  int      status;
+  PyObject *options; /* keeps the bwrap_options alive for the sandbox */
+} SandboxObject;
+
+static PyTypeObject SandboxType;
+
+static void
+signal_process_tree (pid_t root,
+                     int   sig)
+{
+  struct entry
+  {
+    pid_t pid;
+    pid_t ppid;
+  };
+  struct entry *entries = NULL;
+  size_t n_entries = 0;
+  size_t capacity = 0;
+  pid_t *targets = NULL;
+  size_t n_targets = 0;
+  DIR *proc;
+  struct dirent *dirent;
+  size_t i, scanned;
+
+  proc = opendir ("/proc");
+  if (proc == NULL)
+    {
+      kill (root, sig);
+      return;
+    }
+
+  while ((dirent = readdir (proc)) != NULL)
+    {
+      char path[64];
+      char stat[4096];
+      char *close_paren;
+      char *field;
+      int fd;
+      ssize_t len;
+      pid_t pid;
+      pid_t ppid;
+
+      if (dirent->d_name[0] < '1' || dirent->d_name[0] > '9')
+        continue;
+
+      pid = (pid_t) strtol (dirent->d_name, NULL, 10);
+      if (pid <= 0)
+        continue;
+
+      snprintf (path, sizeof (path), "/proc/%d/stat", (int) pid);
+      fd = open (path, O_RDONLY | O_CLOEXEC);
+      if (fd < 0)
+        continue;
+
+      len = read (fd, stat, sizeof (stat) - 1);
+      close (fd);
+      if (len <= 0)
+        continue;
+      stat[len] = '\0';
+
+      /* The command name may contain spaces and parentheses, so the
+       * fields are counted from the last closing parenthesis: the state
+       * character comes first, the parent pid second. */
+      close_paren = strrchr (stat, ')');
+      if (close_paren == NULL)
+        continue;
+
+      field = close_paren + 1;
+      while (*field == ' ')
+        field++;
+      field++; /* the state character */
+      while (*field == ' ')
+        field++;
+
+      ppid = (pid_t) strtol (field, NULL, 10);
+
+      if (n_entries == capacity)
+        {
+          size_t new_capacity = capacity == 0 ? 64 : capacity * 2;
+          struct entry *grown = PyMem_Realloc (entries, new_capacity * sizeof (struct entry));
+
+          if (grown == NULL)
+            break;
+
+          entries = grown;
+          capacity = new_capacity;
+        }
+
+      entries[n_entries].pid = pid;
+      entries[n_entries].ppid = ppid;
+      n_entries++;
+    }
+
+  closedir (proc);
+
+  /* Every process whose ancestry leads to root, so that killing the
+   * sandbox does not leave the processes inside it behind. */
+  targets = PyMem_Calloc (n_entries + 1, sizeof (pid_t));
+  if (targets != NULL)
+    {
+      targets[n_targets++] = root;
+
+      for (scanned = 0; scanned < n_targets; scanned++)
+        for (i = 0; i < n_entries; i++)
+          {
+            size_t j;
+            int known = 0;
+
+            if (entries[i].ppid != targets[scanned])
+              continue;
+
+            for (j = 0; j < n_targets; j++)
+              if (targets[j] == entries[i].pid)
+                {
+                  known = 1;
+                  break;
+                }
+
+            if (!known)
+              targets[n_targets++] = entries[i].pid;
+          }
+
+      for (i = 0; i < n_targets; i++)
+        kill (targets[i], sig);
+
+      PyMem_Free (targets);
+    }
+  else
+    {
+      kill (root, sig);
+    }
+
+  PyMem_Free (entries);
+}
+
+static int
+sandbox_try_reap (SandboxObject *self,
+                  int           *raw_status)
+{
+  pid_t rc;
+  int status = 0;
+
+  if (self->reaped)
+    return 1;
+
+  Py_BEGIN_ALLOW_THREADS
+  rc = waitpid (self->pid, &status, WNOHANG);
+  Py_END_ALLOW_THREADS
+
+  if (rc == 0)
+    return 0;
+
+  if (rc < 0)
+    {
+      PyErr_SetFromErrno (PyExc_OSError);
+      return -1;
+    }
+
+  self->reaped = 1;
+  self->status = decode_status (status);
+  if (raw_status != NULL)
+    *raw_status = status;
+  return 1;
+}
+
+static PyObject *
+Sandbox_pid_get (SandboxObject *self,
+                 void          *Py_UNUSED (closure))
+{
+  return PyLong_FromLong ((long) self->pid);
+}
+
+static PyObject *
+Sandbox_poll (SandboxObject *self,
+              PyObject      *Py_UNUSED (ignored))
+{
+  int rc = sandbox_try_reap (self, NULL);
+
+  if (rc < 0)
+    return NULL;
+
+  if (rc == 0)
+    Py_RETURN_NONE;
+
+  return PyLong_FromLong (self->status);
+}
+
+/* Returns 1 when the sandbox was reaped, 0 on timeout, -1 on error. */
+static int
+sandbox_wait_timeout (SandboxObject *self,
+                      double         timeout)
+{
+  int pidfd;
+  int status = 0;
+  int rc;
+
+  pidfd = (int) syscall (SYS_pidfd_open, self->pid, 0);
+  if (pidfd >= 0)
+    {
+      struct pollfd pfd;
+      int timeout_ms;
+
+      pfd.fd = pidfd;
+      pfd.events = POLLIN;
+      pfd.revents = 0;
+
+      if (timeout >= (double) INT_MAX / 1000.0)
+        timeout_ms = -1;
+      else
+        timeout_ms = (int) (timeout * 1000.0);
+
+      Py_BEGIN_ALLOW_THREADS
+      rc = poll (&pfd, 1, timeout_ms);
+      Py_END_ALLOW_THREADS
+
+      close (pidfd);
+
+      if (rc == 0)
+        return 0;
+
+      if (rc < 0)
+        {
+          PyErr_SetFromErrno (PyExc_OSError);
+          return -1;
+        }
+
+      Py_BEGIN_ALLOW_THREADS
+      rc = bwrap_wait (self->pid, &status);
+      Py_END_ALLOW_THREADS
+
+      if (rc != 0)
+        {
+          PyErr_SetString (PyExc_OSError, "the sandbox could not be waited for");
+          return -1;
+        }
+
+      self->reaped = 1;
+      self->status = status;
+      return 1;
+    }
+
+  /* No pidfd support: check periodically instead of spinning. */
+  {
+    double deadline = monotonic_now () + timeout;
+    struct timespec pause = { 0, 1000000 }; /* 1 ms */
+
+    for (;;)
+      {
+        int reaped = sandbox_try_reap (self, NULL);
+
+        if (reaped != 0)
+          return reaped;
+
+        if (monotonic_now () >= deadline)
+          return 0;
+
+        Py_BEGIN_ALLOW_THREADS
+        nanosleep (&pause, NULL);
+        Py_END_ALLOW_THREADS
+      }
+  }
+}
+
+static PyObject *
+Sandbox_wait (SandboxObject *self,
+              PyObject      *args,
+              PyObject      *kwargs)
+{
+  static char *keywords[] = { "timeout", NULL };
+  PyObject *timeout_obj = Py_None;
+  int status = 0;
+  int rc;
+
+  if (!PyArg_ParseTupleAndKeywords (args, kwargs, "|O", keywords, &timeout_obj))
+    return NULL;
+
+  if (self->reaped)
+    return PyLong_FromLong (self->status);
+
+  if (timeout_obj == Py_None)
+    {
+      Py_BEGIN_ALLOW_THREADS
+      rc = bwrap_wait (self->pid, &status);
+      Py_END_ALLOW_THREADS
+
+      if (rc != 0)
+        {
+          PyErr_SetString (PyExc_OSError, "the sandbox could not be waited for");
+          return NULL;
+        }
+
+      self->reaped = 1;
+      self->status = status;
+      return PyLong_FromLong (self->status);
+    }
+
+  {
+    double timeout = PyFloat_AsDouble (timeout_obj);
+
+    if (timeout == -1.0 && PyErr_Occurred ())
+      return NULL;
+
+    if (timeout < 0)
+      {
+        PyErr_SetString (PyExc_ValueError, "timeout must not be negative");
+        return NULL;
+      }
+
+    rc = sandbox_wait_timeout (self, timeout);
+    if (rc < 0)
+      return NULL;
+
+    if (rc == 0)
+      Py_RETURN_NONE;
+
+    return PyLong_FromLong (self->status);
+  }
+}
+
+static PyObject *
+Sandbox_terminate (SandboxObject *self,
+                   PyObject      *Py_UNUSED (ignored))
+{
+  if (!self->reaped)
+    signal_process_tree (self->pid, SIGTERM);
+
+  Py_RETURN_NONE;
+}
+
+static PyObject *
+Sandbox_kill (SandboxObject *self,
+              PyObject      *Py_UNUSED (ignored))
+{
+  if (!self->reaped)
+    signal_process_tree (self->pid, SIGKILL);
+
+  Py_RETURN_NONE;
+}
+
+static PyMethodDef Sandbox_methods[] = {
+  { "poll", (PyCFunction) Sandbox_poll, METH_NOARGS,
+    "poll()\n--\n\nReturn None while the sandbox is running, its exit status otherwise." },
+  { "wait", (PyCFunction) (void (*) (void)) Sandbox_wait, METH_VARARGS | METH_KEYWORDS,
+    "wait(timeout=None)\n--\n\nWait for the sandbox and return its exit status; with a\n"
+    "timeout in seconds, return None if the sandbox is still running." },
+  { "terminate", (PyCFunction) Sandbox_terminate, METH_NOARGS,
+    "terminate()\n--\n\nSend SIGTERM to the sandbox and to the processes inside it." },
+  { "kill", (PyCFunction) Sandbox_kill, METH_NOARGS,
+    "kill()\n--\n\nSend SIGKILL to the sandbox and to the processes inside it." },
+  { NULL, NULL, 0, NULL }
+};
+
+static PyGetSetDef Sandbox_getset[] = {
+  { "pid", (getter) Sandbox_pid_get, NULL,
+    "Process id of the sandbox supervisor.", NULL },
+  { NULL, NULL, NULL, NULL, NULL }
+};
+
+static void
+Sandbox_dealloc (SandboxObject *self)
+{
+  /* An un-reaped sandbox is left to the caller: waiting here would block
+   * the interpreter in a destructor. */
+  Py_XDECREF (self->options);
+  self->options = NULL;
+
+  Py_TYPE (self)->tp_free ((PyObject *) self);
+}
+
+static PyTypeObject SandboxType = {
+  PyVarObject_HEAD_INIT (NULL, 0)
+  .tp_name = "bwrap.Sandbox",
+  .tp_doc = "Sandbox(pid, options)\n--\n\nA sandbox running in the background. Created by bwrap.spawn()\n"
+            "and bwrap.run_script(); it never waits on its own.",
+  .tp_basicsize = sizeof (SandboxObject),
+  .tp_itemsize = 0,
+  .tp_flags = Py_TPFLAGS_DEFAULT,
+  .tp_dealloc = (destructor) Sandbox_dealloc,
+  .tp_methods = Sandbox_methods,
+  .tp_getset = Sandbox_getset,
+};
+
+/* ------------------------------------------------------------------ */
+/* module functions                                                    */
+/* ------------------------------------------------------------------ */
+
+/* The default sandbox: the host file system read-only, with a writable
+ * /tmp, /proc and /dev, which is what a background script needs. */
+static PyObject *
+default_options (void)
+{
+  bwrap_options *opts = bwrap_options_new ();
+  char *error = NULL;
+  PyObject *result;
+
+  if (opts == NULL)
+    return PyErr_NoMemory ();
+
+  if (bwrap_options_ro_bind (opts, "/", "/", 0, &error) != 0 ||
+      bwrap_options_tmpfs (opts, "/tmp", &error) != 0 ||
+      bwrap_options_proc (opts, "/proc", &error) != 0 ||
+      bwrap_options_dev (opts, "/dev", &error) != 0)
+    {
+      PyObject *exception = raise_lib_error (error, "the default sandbox could not be built");
+
+      bwrap_options_free (opts);
+      return exception;
+    }
+
+  result = Options_from_pointer (opts);
+  return result;
+}
+
+static PyObject *
+spawn_with_command (PyObject *command,
+                    PyObject *options)
+{
+  PyObject *options_obj;
+  OptionsObject *opts;
+  PyObject *keep = NULL;
+  const char **argv = NULL;
+  int argc = 0;
+  char *error = NULL;
+  pid_t pid = -1;
+  SandboxObject *sandbox;
+  int rc;
+
+  if (options == NULL || options == Py_None)
+    {
+      options_obj = default_options ();
+      if (options_obj == NULL)
+        return NULL;
+    }
+  else
+    {
+      if (!PyObject_TypeCheck (options, &OptionsType))
+        {
+          PyErr_SetString (PyExc_TypeError, "options must be a bwrap.Options instance");
+          return NULL;
+        }
+
+      Py_INCREF (options);
+      options_obj = options;
+    }
+
+  opts = (OptionsObject *) options_obj;
+
+  if (sequence_to_argv (command, &argv, &argc, &keep) != 0)
+    {
+      Py_DECREF (options_obj);
+      return NULL;
+    }
+
+  rc = bwrap_options_set_command (opts->opts, argc, argv, &error);
+
+  PyMem_Free (argv);
+  Py_DECREF (keep);
+
+  if (rc != 0)
+    {
+      PyObject *exception = raise_lib_error (error, "the command could not be set");
+
+      Py_DECREF (options_obj);
+      return exception;
+    }
+
+  Py_BEGIN_ALLOW_THREADS
+  rc = bwrap_spawn (opts->opts, &pid, &error);
+  Py_END_ALLOW_THREADS
+
+  if (rc != 0)
+    {
+      PyObject *exception = raise_lib_error (error, "the sandbox could not be started");
+
+      Py_DECREF (options_obj);
+      return exception;
+    }
+
+  sandbox = (SandboxObject *) SandboxType.tp_alloc (&SandboxType, 0);
+  if (sandbox == NULL)
+    {
+      Py_DECREF (options_obj);
+      return NULL;
+    }
+
+  sandbox->pid = pid;
+  sandbox->reaped = 0;
+  sandbox->status = -1;
+  sandbox->options = options_obj; /* steals the reference */
+
+  return (PyObject *) sandbox;
+}
+
+static PyObject *
+module_spawn (PyObject *Py_UNUSED (self),
+              PyObject *args,
+              PyObject *kwargs)
+{
+  static char *keywords[] = { "command", "options", NULL };
+  PyObject *command;
+  PyObject *options = Py_None;
+
+  if (!PyArg_ParseTupleAndKeywords (args, kwargs, "O|O", keywords, &command, &options))
+    return NULL;
+
+  return spawn_with_command (command, options);
+}
+
+static PyObject *
+module_run_script (PyObject *Py_UNUSED (self),
+                   PyObject *args,
+                   PyObject *kwargs)
+{
+  static char *keywords[] = { "script", "options", NULL };
+  const char *script;
+  PyObject *options = Py_None;
+  PyObject *command;
+  PyObject *result;
+
+  if (!PyArg_ParseTupleAndKeywords (args, kwargs, "s|O", keywords, &script, &options))
+    return NULL;
+
+  command = Py_BuildValue ("[sss]", "/bin/sh", "-c", script);
+  if (command == NULL)
+    return NULL;
+
+  result = spawn_with_command (command, options);
+  Py_DECREF (command);
+
+  return result;
+}
+
+static PyObject *
+module_version (PyObject *Py_UNUSED (self),
+                PyObject *Py_UNUSED (ignored))
+{
+  return PyUnicode_FromString (bwrap_version_string ());
+}
+
+static PyObject *
+module_usage (PyObject *Py_UNUSED (self),
+              PyObject *args)
+{
+  const char *program_name = "bwrap";
+
+  if (!PyArg_ParseTuple (args, "|s", &program_name))
+    return NULL;
+
+  bwrap_print_usage (stdout, program_name);
+  fflush (stdout);
+
+  Py_RETURN_NONE;
+}
+
+static PyMethodDef module_methods[] = {
+  { "spawn", (PyCFunction) (void (*) (void)) module_spawn, METH_VARARGS | METH_KEYWORDS,
+    "spawn(command, options=None)\n--\n\nStart a sandbox running command in the background and\n"
+    "return a Sandbox immediately, without waiting for it." },
+  { "run_script", (PyCFunction) (void (*) (void)) module_run_script, METH_VARARGS | METH_KEYWORDS,
+    "run_script(script, options=None)\n--\n\nStart a background sandbox that runs the script\n"
+    "text through /bin/sh -c and return a Sandbox immediately." },
+  { "version", (PyCFunction) module_version, METH_NOARGS,
+    "version()\n--\n\nThe version of bubblewrap this module was built against." },
+  { "usage", (PyCFunction) module_usage, METH_VARARGS,
+    "usage(program_name='bwrap')\n--\n\nPrint the command line usage to stdout." },
+  { NULL, NULL, 0, NULL }
+};
+
+static struct PyModuleDef bwrap_module = {
+  PyModuleDef_HEAD_INIT,
+  "bwrap",
+  "Python bindings for libbwrap: background sandboxes built from an Options object.",
+  -1,
+  module_methods,
+  NULL,
+  NULL,
+  NULL,
+  NULL
+};
+
+PyMODINIT_FUNC
+PyInit_bwrap (void)
+{
+  PyObject *module;
+
+  if (PyType_Ready (&OptionsType) < 0)
+    return NULL;
+
+  if (PyType_Ready (&SandboxType) < 0)
+    return NULL;
+
+  module = PyModule_Create (&bwrap_module);
+  if (module == NULL)
+    return NULL;
+
+  Py_INCREF (&OptionsType);
+  if (PyModule_AddObject (module, "Options", (PyObject *) &OptionsType) < 0)
+    {
+      Py_DECREF (&OptionsType);
+      Py_DECREF (module);
+      return NULL;
+    }
+
+  Py_INCREF (&SandboxType);
+  if (PyModule_AddObject (module, "Sandbox", (PyObject *) &SandboxType) < 0)
+    {
+      Py_DECREF (&SandboxType);
+      Py_DECREF (module);
+      return NULL;
+    }
+
+  PyModule_AddIntConstant (module, "UNSHARE_USER", BWRAP_UNSHARE_USER);
+  PyModule_AddIntConstant (module, "UNSHARE_USER_TRY", BWRAP_UNSHARE_USER_TRY);
+  PyModule_AddIntConstant (module, "UNSHARE_PID", BWRAP_UNSHARE_PID);
+  PyModule_AddIntConstant (module, "UNSHARE_IPC", BWRAP_UNSHARE_IPC);
+  PyModule_AddIntConstant (module, "UNSHARE_NET", BWRAP_UNSHARE_NET);
+  PyModule_AddIntConstant (module, "UNSHARE_UTS", BWRAP_UNSHARE_UTS);
+  PyModule_AddIntConstant (module, "UNSHARE_CGROUP", BWRAP_UNSHARE_CGROUP);
+  PyModule_AddIntConstant (module, "UNSHARE_CGROUP_TRY", BWRAP_UNSHARE_CGROUP_TRY);
+  PyModule_AddIntConstant (module, "UNSHARE_ALL", BWRAP_UNSHARE_ALL);
+  PyModule_AddIntConstant (module, "SHARE_NET", BWRAP_SHARE_NET);
+
+  return module;
+}
