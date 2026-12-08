@@ -11,36 +11,46 @@ layers; bwrap itself stays unprivileged.
 """
 
 import shutil
+import subprocess
 import sys
 
 import bwrap
 
 from common import scratch_dir
 
+# 77 is what ctest is told to treat as "skipped". Only the reasons below
+# skip; anything else is a failure, so that a broken broker cannot hide.
+SKIP = 77
+
 if not hasattr(bwrap, "docker_image"):
     print("SKIP: this build has no Docker support")
-    sys.exit(0)
+    sys.exit(SKIP)
 
 if shutil.which("docker") is None:
     print("SKIP: docker is not installed")
-    sys.exit(0)
+    sys.exit(SKIP)
+
+if subprocess.run(["docker", "version"], stdout=subprocess.DEVNULL,
+                   stderr=subprocess.DEVNULL).returncode != 0:
+    print("SKIP: the Docker daemon is not reachable")
+    sys.exit(SKIP)
 
 image = "ubuntu:24.04"
+
+if subprocess.run(["docker", "image", "inspect", image], stdout=subprocess.DEVNULL,
+                  stderr=subprocess.DEVNULL).returncode != 0:
+    print("SKIP: %s is not present locally; pull it first" % image)
+    sys.exit(SKIP)
+
 workspace = scratch_dir("bwrap-image-")
 
-try:
-    sandbox = bwrap.docker_image(
-        image,
-        ["/bin/sh", "-c",
-         'echo "inside the image:"; cat /etc/os-release | head -2; '
-         'echo "user: $(id -un)"; echo hello > /workspace/from-sandbox'],
-        workspace=workspace)
-except (ValueError, OSError) as error:
-    # No daemon, no access to it, or the image is not pulled yet: the
-    # message says which, and there is nothing to fall back to.
-    print("SKIP:", error)
-    shutil.rmtree(workspace, ignore_errors=True)
-    sys.exit(0)
+sandbox = bwrap.docker_image(
+    image,
+    ["/bin/sh", "-c",
+     'PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin; '
+     'echo "inside the image:"; cat /etc/os-release | head -2; '
+     'echo "user: $(id -un)"; echo hello > /workspace/from-sandbox'],
+    workspace=workspace)
 
 print("supervisor pid:", sandbox.pid)
 print("the sandbox is running in the background:", sandbox.poll() is None)

@@ -68,6 +68,13 @@ static gid_t overflow_gid;
 static bool is_privileged; /* See acquire_privs() */
 static const char *host_tty_dev;
 static int proc_fd = -1;
+static pid_t supervisor_pid = -1;
+
+/* The supervisor keeps the read end, the sandbox the write end: once the
+ * supervisor is gone there is no reader left and poll() on the write end
+ * reports POLLERR, which is how a sandbox that has not armed PDEATHSIG yet
+ * learns that nobody is left to take it down. */
+static int supervisor_pipe[2] = { -1, -1 };
 
 /* The sandbox we are setting up. The engine runs in a process dedicated to
  * it, so a single options object per process is all we need. */
@@ -177,14 +184,55 @@ seccomp_programs_apply (void)
 }
 
 
+/* The pid of the process that created us, when it matters: the kernel
+ * delivers PR_SET_PDEATHSIG only for a parent that is still alive at the
+ * moment it is armed. A supervisor that was killed before the sandbox got
+ * that far would never be heard of again, and the sandbox would run on as
+ * an orphan, so every place that arms the signal also checks that the
+ * parent is still the one we started with. */
+static pid_t expected_parent = -1;
+
+/* A descriptor whose other end only the supervisor holds: the write end of
+ * the pipe the sandbox reports on. Once the supervisor is gone there is no
+ * reader left and poll() reports POLLERR on it. Unlike getppid(), this
+ * works inside a new pid namespace, where the parent is not visible. */
+static int parent_probe_fd = -1;
+
+static void
+die_if_parent_is_gone (void)
+{
+  if (!opts->opt_die_with_parent)
+    return;
+
+  if (parent_probe_fd != -1)
+    {
+      struct pollfd pfd = { .fd = parent_probe_fd, .events = 0, .revents = 0 };
+
+      if (poll (&pfd, 1, 0) > 0 && (pfd.revents & (POLLERR | POLLHUP | POLLNVAL)))
+        _exit (1);
+
+      return;
+    }
+
+  /* No descriptor to ask: fall back to the pid, which is only meaningful
+   * when our parent is in our own pid namespace. */
+  if (expected_parent != -1 && getpid () != 1 && getppid () != expected_parent)
+    _exit (1);
+}
+
 /* If --die-with-parent was specified, use PDEATHSIG to ensure SIGKILL
  * is sent to the current process when our parent dies.
  */
 static void
 handle_die_with_parent (void)
 {
-  if (opts->opt_die_with_parent && prctl (PR_SET_PDEATHSIG, SIGKILL, 0, 0, 0) != 0)
+  if (!opts->opt_die_with_parent)
+    return;
+
+  if (prctl (PR_SET_PDEATHSIG, SIGKILL, 0, 0, 0) != 0)
     die_with_error ("prctl");
+
+  die_if_parent_is_gone ();
 }
 
 static void
@@ -304,7 +352,7 @@ monitor_child (int event_fd, pid_t child_pid, int setup_finished_fd)
   int num_fds;
   int liveness_index = -1;
   struct signalfd_siginfo fdsi;
-  int dont_close[] = {-1, -1, -1, -1, -1};
+  int dont_close[8] = { -1, -1, -1, -1, -1, -1, -1, -1 };
   unsigned int j = 0;
   int exitc;
   pid_t died_pid;
@@ -320,6 +368,8 @@ monitor_child (int event_fd, pid_t child_pid, int setup_finished_fd)
     dont_close[j++] = setup_finished_fd;
   if (opts->liveness_fd != -1)
     dont_close[j++] = opts->liveness_fd;
+  if (supervisor_pipe[0] != -1)
+    dont_close[j++] = supervisor_pipe[0];
   assert (j < sizeof(dont_close)/sizeof(*dont_close));
   fdwalk (proc_fd, close_extra_fds, dont_close);
 
@@ -447,6 +497,13 @@ do_init (int event_fd, pid_t initial_pid)
 
   /* Optionally bind our lifecycle to that of the caller */
   handle_die_with_parent ();
+
+  /* The check has run; the descriptor has no business in the sandbox. */
+  if (parent_probe_fd != -1)
+    {
+      close (parent_probe_fd);
+      parent_probe_fd = -1;
+    }
 
   seccomp_programs_apply ();
 
@@ -1828,6 +1885,9 @@ bwrap_engine_run (bwrap_options *options)
   if (child_wait_fd == -1)
     die_with_error ("eventfd()");
 
+  if (pipe2 (supervisor_pipe, O_CLOEXEC) != 0)
+    die_with_error ("pipe2()");
+
   /* Track whether pre-exec setup finished if we're reporting process exit */
   if (opts->opt_json_status_fd != -1)
     {
@@ -1852,6 +1912,8 @@ bwrap_engine_run (bwrap_options *options)
       prctl (PR_SET_CHILD_SUBREAPER, 1, 0, 0, 0);
       create_pid_socketpair (intermediate_pids_sockets);
     }
+
+  supervisor_pid = getpid ();
 
   pid = raw_clone (clone_flags, NULL);
   if (pid == -1)
@@ -1950,6 +2012,19 @@ bwrap_engine_run (bwrap_options *options)
       return monitor_child (event_fd, pid, setup_finished_pipe[0]);
     }
 
+  /* We are the sandbox: our parent must still be the supervisor that
+   * created us, otherwise it was killed before we could arm PDEATHSIG and
+   * nobody is left to take us down. */
+  expected_parent = supervisor_pid;
+  parent_probe_fd = supervisor_pipe[1];
+  if (supervisor_pipe[0] != -1)
+    close (supervisor_pipe[0]);
+  /* Arm it before anything else: every step from here on can block on the
+   * supervisor, and a supervisor that dies in between must still take the
+   * sandbox with it. */
+  handle_die_with_parent ();
+  die_if_parent_is_gone ();
+
   /* The descriptor that tells the supervisor whether the process that
    * started it is still alive belongs to the supervisor only. */
   if (opts->liveness_fd != -1)
@@ -2004,6 +2079,41 @@ bwrap_engine_run (bwrap_options *options)
     close (opts->opt_json_status_fd);
 
   /* Wait for the parent to init uid/gid maps and drop caps */
+  {
+    struct pollfd wait_fds[2];
+    int wait_count = 1;
+
+    wait_fds[0].fd = child_wait_fd;
+    wait_fds[0].events = POLLIN;
+    if (parent_probe_fd != -1)
+      {
+        wait_fds[1].fd = parent_probe_fd;
+        wait_fds[1].events = 0;
+        wait_count = 2;
+      }
+
+    for (;;)
+      {
+        int ready = poll (wait_fds, wait_count, -1);
+
+        if (ready < 0)
+          {
+            if (errno == EINTR)
+              continue;
+            die_with_error ("waiting for the parent failed");
+          }
+
+        if (parent_probe_fd != -1 && wait_fds[1].revents != 0)
+          _exit (1); /* the supervisor is gone */
+
+        if (wait_fds[0].revents & POLLIN)
+          break;
+
+        if (wait_fds[0].revents & (POLLERR | POLLHUP | POLLNVAL))
+          _exit (1); /* nobody will ever give the go-ahead */
+      }
+  }
+
   res = read (child_wait_fd, &val, 8);
   close (child_wait_fd);
 
@@ -2329,9 +2439,20 @@ bwrap_engine_run (bwrap_options *options)
        * need some process to own these.
        */
 
-      pid = fork ();
-      if (pid == -1)
-        die_with_error ("Can't fork for pid 1");
+      {
+        pid_t forking_pid = getpid ();
+        pid_t our_parent = expected_parent;
+
+        pid = fork ();
+        if (pid == -1)
+          die_with_error ("Can't fork for pid 1");
+
+        /* The child must still see the process that forked it; we keep
+         * our own parent. */
+        expected_parent = pid == 0 ? forking_pid : our_parent;
+      }
+
+      die_if_parent_is_gone ();
 
       if (pid != 0)
         {
@@ -2343,12 +2464,16 @@ bwrap_engine_run (bwrap_options *options)
              process).
              Any other fds will been passed on to the child though. */
           {
-            int dont_close[3];
+            int dont_close[4];
             int j = 0;
             if (event_fd != -1)
               dont_close[j++] = event_fd;
             if (opts->opt_sync_fd != -1)
               dont_close[j++] = opts->opt_sync_fd;
+            /* do_init() still has to learn whether the supervisor is
+               there when it arms PDEATHSIG. */
+            if (parent_probe_fd != -1)
+              dont_close[j++] = parent_probe_fd;
             dont_close[j++] = -1;
             fdwalk (proc_fd, close_extra_fds, dont_close);
           }
@@ -2375,6 +2500,12 @@ bwrap_engine_run (bwrap_options *options)
 
   /* Optionally bind our lifecycle */
   handle_die_with_parent ();
+
+  if (parent_probe_fd != -1)
+    {
+      close (parent_probe_fd);
+      parent_probe_fd = -1;
+    }
 
   if (!is_privileged)
     set_ambient_capabilities ();

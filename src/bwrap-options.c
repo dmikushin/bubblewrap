@@ -143,12 +143,20 @@ bwrap_options_free (bwrap_options *opts)
   LockFile *lock;
   SeccompProgram *program;
   EnvOp *env_op;
+  size_t i;
 
   if (opts == NULL)
     return;
 
+  /* The options object owns the layer descriptors: whatever the engine did
+   * not attach and close, we close here. */
+  for (i = 0; i < opts->n_layers; i++)
+    if (opts->layer_fds[i] >= 0)
+      close (opts->layer_fds[i]);
+
   free (opts->layer_fds);
   opts->layer_fds = NULL;
+  opts->n_layers = 0;
   free (opts->writable_dir);
   opts->writable_dir = NULL;
 
@@ -1884,6 +1892,10 @@ bwrap_options_set_rootfs_layers (bwrap_options *opts,
 
   if (opts->layer_fds != NULL)
     {
+      for (i = 0; i < opts->n_layers; i++)
+        if (opts->layer_fds[i] >= 0)
+          close (opts->layer_fds[i]);
+
       free (opts->layer_fds);
       opts->layer_fds = NULL;
       opts->n_layers = 0;

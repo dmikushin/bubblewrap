@@ -231,6 +231,58 @@ class BackgroundSandboxTest(unittest.TestCase):
         self.assertEqual(self.processes_with_tag(tag), [],
                          "the sandbox must not outlive the process that started it")
 
+
+    def test_kill_right_after_spawn_leaves_nothing_behind(self):
+        """A sandbox that has not armed anything yet must still go away: the
+        existing kill tests wait for a process to appear, which is exactly
+        the window this one covers."""
+        tag = "bwrap-pytest-immediate-%d" % os.getpid()
+
+        for delay in (0, 0.005, 0.02):
+            for _ in range(10):
+                sandbox = bwrap.spawn(
+                    ["/bin/sh", "-c",
+                     'setsid /bin/sh -c "while :; do sleep 5; done" %s '
+                     '>/dev/null 2>&1 & sleep 300' % tag])
+                if delay:
+                    time.sleep(delay)
+                sandbox.kill()
+                sandbox.wait(timeout=10)
+
+        deadline = time.monotonic() + 10
+        while self.processes_with_tag(tag) and time.monotonic() < deadline:
+            time.sleep(0.05)
+        self.assertEqual(self.processes_with_tag(tag), [],
+                         "kill() right after spawn() must leave no process behind")
+
+    def test_a_forked_child_cannot_touch_the_sandbox_of_its_parent(self):
+        sandbox = bwrap.run_script("sleep 300")
+
+        pid = os.fork()
+        if pid == 0:
+            del sandbox          # the child's copy must not take it down
+            os._exit(0)
+        os.waitpid(pid, 0)
+
+        time.sleep(0.3)
+        self.assertIsNone(sandbox.poll(),
+                          "the sandbox of the parent must outlive a forked child")
+
+        pid = os.fork()
+        if pid == 0:
+            try:
+                sandbox.terminate()
+                os._exit(1)      # it must not have worked
+            except RuntimeError:
+                os._exit(0)
+        _, status = os.waitpid(pid, 0)
+        self.assertEqual(os.WEXITSTATUS(status), 0,
+                         "a forked child must not be able to terminate the sandbox")
+        self.assertIsNone(sandbox.poll())
+
+        sandbox.terminate()
+        sandbox.wait(timeout=10)
+
     def test_a_sandbox_survives_the_thread_that_spawned_it(self):
         """A sandbox is a process of its own: the thread that called spawn()
         may come and go without taking the sandbox with it."""

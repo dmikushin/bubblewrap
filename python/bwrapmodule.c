@@ -751,6 +751,10 @@ typedef struct
    * unrelated process that happens to own the pid by now. -1 when the
    * kernel has no pidfd support. */
   int      pidfd;
+  /* The process that created this sandbox. A forked child inherits the
+   * object but must never take the sandbox down: the pidfd, the pid and the
+   * reaping all belong to the creating process. */
+  pid_t    owner_pid;
   /* Serialises reaping: two threads waiting for the same sandbox must not
    * both call waitpid(), and the second one must see the status the first
    * one collected. */
@@ -764,6 +768,24 @@ typedef struct
   char    *client_key;      /* owned */
   char    *connect_command; /* owned */
 } SandboxObject;
+
+/* True when this process is the one that created the sandbox. */
+static int
+sandbox_is_ours (SandboxObject *self)
+{
+  return self->owner_pid == getpid ();
+}
+
+static PyObject *
+sandbox_not_ours (void)
+{
+  PyErr_SetString (PyExc_RuntimeError,
+                   "this Sandbox belongs to the process that created it; "
+                   "a forked child must not signal or reap it");
+  return NULL;
+}
+
+
 
 static PyTypeObject SandboxType;
 
@@ -995,6 +1017,9 @@ static PyObject *
 Sandbox_poll (SandboxObject *self,
               PyObject      *Py_UNUSED (ignored))
 {
+  if (!sandbox_is_ours (self))
+    return sandbox_not_ours ();
+
   int rc = sandbox_try_reap (self, NULL);
 
   if (rc < 0)
@@ -1071,6 +1096,9 @@ Sandbox_wait (SandboxObject *self,
               PyObject      *args,
               PyObject      *kwargs)
 {
+  if (!sandbox_is_ours (self))
+    return sandbox_not_ours ();
+
   static char *keywords[] = { "timeout", NULL };
   PyObject *timeout_obj = Py_None;
   int rc;
@@ -1124,6 +1152,9 @@ static PyObject *
 Sandbox_terminate (SandboxObject *self,
                    PyObject      *Py_UNUSED (ignored))
 {
+  if (!sandbox_is_ours (self))
+    return sandbox_not_ours ();
+
   if (!self->reaped)
     sandbox_signal (self->pid, self->pidfd, SIGTERM);
 
@@ -1134,6 +1165,9 @@ static PyObject *
 Sandbox_kill (SandboxObject *self,
               PyObject      *Py_UNUSED (ignored))
 {
+  if (!sandbox_is_ours (self))
+    return sandbox_not_ours ();
+
   if (!self->reaped)
     sandbox_signal (self->pid, self->pidfd, SIGKILL);
 
@@ -1490,6 +1524,9 @@ Sandbox_wait_ready (SandboxObject *self,
                     PyObject      *args,
                     PyObject      *kwargs)
 {
+  if (!sandbox_is_ours (self))
+    return sandbox_not_ours ();
+
   static char *keywords[] = { "timeout", NULL };
   double timeout = 30.0;
   double deadline;
@@ -1595,7 +1632,8 @@ Sandbox_dealloc (SandboxObject *self)
    * alive: those sandboxes are killed too. The kill is followed by a
    * bounded wait, never an unbounded one, so a sandbox that is slow to
    * die cannot hang the interpreter. */
-  sandbox_take_down (self);
+  if (sandbox_is_ours (self))
+    sandbox_take_down (self);
 
   if (self->pidfd >= 0)
     {
@@ -1764,14 +1802,15 @@ spawn_with_command (PyObject *command,
       return exception;
     }
 
-  Py_BEGIN_ALLOW_THREADS
   liveness_fd = module_liveness_fd ();
   if (liveness_fd < 0)
     {
       PyErr_SetFromErrno (PyExc_OSError);
+      Py_DECREF (options_obj);
       return NULL;
     }
 
+  Py_BEGIN_ALLOW_THREADS
   forking_supervisor = 1;
   rc = bwrap_spawn_with_liveness (opts->opts, liveness_fd, &pid, &error);
   forking_supervisor = 0;
@@ -1796,6 +1835,7 @@ spawn_with_command (PyObject *command,
     }
 
   sandbox->pid = pid;
+  sandbox->owner_pid = getpid ();
   sandbox->reaped = 0;
   sandbox->status = -1;
   sandbox->port = -1; /* not an interactive sandbox */
@@ -2242,6 +2282,25 @@ find_in_path (const char *name)
   return NULL;
 }
 
+
+/* Removes a client key directory that interactive() created itself. Only
+ * called on a failure path: on success the key belongs to the caller. */
+static void
+remove_client_key_dir (const char *dir,
+                       const char *key)
+{
+  if (key != NULL)
+    {
+      cleanup_free char *public_key_path = xasprintf ("%s.pub", key);
+
+      unlink (key);
+      unlink (public_key_path);
+    }
+
+  if (dir != NULL)
+    rmdir (dir);
+}
+
 static PyObject *interactive_start (const char *public_key,
                                       const char *workspace_arg,
                                       PyObject   *port_obj,
@@ -2430,137 +2489,6 @@ interactive_start (const char *public_key,
   *port_unavailable = 0;
   *used_port = -1;
 
-  /* Without a public key of the caller, generate a throw-away pair inside
-   * the workspace and authorize it. It keeps a test or a quick experiment
-   * free of key juggling; it is not a security boundary, since the private
-   * key sits in the workspace next to the sandbox. */
-  if (public_key == NULL)
-    {
-      char template[PATH_MAX];
-      struct stat info;
-
-      if (mkdir (workspace_arg, 0700) != 0 && errno != EEXIST)
-        {
-          PyErr_SetFromErrnoWithFilename (PyExc_OSError, workspace_arg);
-          return NULL;
-        }
-
-      if (stat (workspace_arg, &info) != 0 || !S_ISDIR (info.st_mode))
-        {
-          PyErr_Format (PyExc_OSError, "%s is not a directory", workspace_arg);
-          return NULL;
-        }
-
-      ssh_keygen = find_in_path ("ssh-keygen");
-      if (ssh_keygen == NULL)
-        {
-          PyErr_SetString (PyExc_OSError,
-                           "no public_key was given and ssh-keygen is not installed");
-          return NULL;
-        }
-
-      if ((size_t) snprintf (template, sizeof (template), "%s/.bwrap-client-key-XXXXXX",
-                             workspace_arg) >= sizeof (template))
-        {
-          free (ssh_keygen);
-          PyErr_SetString (PyExc_ValueError, "the workspace path is too long");
-          return NULL;
-        }
-
-      {
-        /* mkdtemp() returns the buffer it was given, which lives on this
-         * stack frame; keep a copy of it. */
-        char *made = mkdtemp (template);
-
-        if (made == NULL)
-          {
-            free (ssh_keygen);
-            PyErr_SetFromErrnoWithFilename (PyExc_OSError, template);
-            return NULL;
-          }
-
-        client_keys_dir = strdup (made);
-        if (client_keys_dir == NULL)
-          {
-            free (ssh_keygen);
-            return PyErr_NoMemory ();
-          }
-      }
-
-      client_key = xasprintf ("%s/client", client_keys_dir);
-
-      {
-        char *const keygen_argv[] = {
-          ssh_keygen, "-q", "-t", "ed25519", "-N", "", "-f", client_key, NULL
-        };
-
-        Py_BEGIN_ALLOW_THREADS
-        rc = run_program (ssh_keygen, keygen_argv);
-        Py_END_ALLOW_THREADS
-
-        if (rc != 0)
-          {
-            PyErr_Format (PyExc_OSError, "ssh-keygen could not create %s", client_key);
-            goto fail;
-          }
-      }
-
-      {
-        cleanup_free char *public_key_path = xasprintf ("%s.pub", client_key);
-        cleanup_free char *contents = NULL;
-        size_t size = 0;
-        int fd = open (public_key_path, O_RDONLY | O_CLOEXEC);
-
-        if (fd < 0)
-          {
-            PyErr_SetFromErrnoWithFilename (PyExc_OSError, public_key_path);
-            goto fail;
-          }
-
-        contents = load_file_data (fd, &size);
-        close (fd);
-
-        if (contents == NULL)
-          {
-            PyErr_SetFromErrnoWithFilename (PyExc_OSError, public_key_path);
-            goto fail;
-          }
-
-        generated_public_key = strdup (contents);
-        if (generated_public_key == NULL)
-          {
-            PyErr_NoMemory ();
-            goto fail;
-          }
-      }
-
-      public_key = generated_public_key;
-    }
-
-  {
-    size_t len = strlen (public_key);
-
-    while (len > 0 && (public_key[len - 1] == '\n' || public_key[len - 1] == '\r' ||
-                       public_key[len - 1] == ' ' || public_key[len - 1] == '\t'))
-      len--;
-
-    if (len == 0)
-      {
-        PyErr_SetString (PyExc_ValueError, "public_key must not be empty");
-        return NULL;
-      }
-
-    if (memchr (public_key, '\n', len) != NULL || memchr (public_key, '\r', len) != NULL)
-      {
-        PyErr_SetString (PyExc_ValueError,
-                         "public_key must be a single authorized_keys line");
-        return NULL;
-      }
-
-    public_key_line = public_key;
-    public_key_len = len;
-  }
-
   if (workspace_arg[0] == '\0')
     {
       PyErr_SetString (PyExc_ValueError, "workspace must not be empty");
@@ -2640,6 +2568,121 @@ interactive_start (const char *public_key,
     workspace = strdup (workspace_arg);
     if (workspace == NULL)
       return PyErr_NoMemory ();
+  }
+
+  /* Without a public key of the caller, generate a throw-away pair inside
+   * the workspace and authorize it. It keeps a test or a quick experiment
+   * free of key juggling; it is not a security boundary, since the private
+   * key sits in the workspace next to the sandbox. */
+  if (public_key == NULL)
+    {
+      char template[PATH_MAX];
+      ssh_keygen = find_in_path ("ssh-keygen");
+      if (ssh_keygen == NULL)
+        {
+          PyErr_SetString (PyExc_OSError,
+                           "no public_key was given and ssh-keygen is not installed");
+          goto fail;
+        }
+
+      if ((size_t) snprintf (template, sizeof (template), "%s/.bwrap-client-key-XXXXXX",
+                             workspace_arg) >= sizeof (template))
+        {
+          PyErr_SetString (PyExc_ValueError, "the workspace path is too long");
+          goto fail;
+        }
+
+      {
+        /* mkdtemp() returns the buffer it was given, which lives on this
+         * stack frame; keep a copy of it. */
+        char *made = mkdtemp (template);
+
+        if (made == NULL)
+          {
+            PyErr_SetFromErrnoWithFilename (PyExc_OSError, template);
+            goto fail;
+          }
+
+        client_keys_dir = strdup (made);
+        if (client_keys_dir == NULL)
+          {
+            PyErr_NoMemory ();
+          goto fail;
+          }
+      }
+
+      client_key = xasprintf ("%s/client", client_keys_dir);
+
+      {
+        char *const keygen_argv[] = {
+          ssh_keygen, "-q", "-t", "ed25519", "-N", "", "-f", client_key, NULL
+        };
+
+        Py_BEGIN_ALLOW_THREADS
+        rc = run_program (ssh_keygen, keygen_argv);
+        Py_END_ALLOW_THREADS
+
+        if (rc != 0)
+          {
+            PyErr_Format (PyExc_OSError, "ssh-keygen could not create %s", client_key);
+            goto fail;
+          }
+      }
+
+      {
+        cleanup_free char *public_key_path = xasprintf ("%s.pub", client_key);
+        cleanup_free char *contents = NULL;
+        size_t size = 0;
+        int fd = open (public_key_path, O_RDONLY | O_CLOEXEC);
+
+        if (fd < 0)
+          {
+            PyErr_SetFromErrnoWithFilename (PyExc_OSError, public_key_path);
+            goto fail;
+          }
+
+        contents = load_file_data (fd, &size);
+        close (fd);
+
+        if (contents == NULL)
+          {
+            PyErr_SetFromErrnoWithFilename (PyExc_OSError, public_key_path);
+            goto fail;
+          }
+
+        generated_public_key = strdup (contents);
+        if (generated_public_key == NULL)
+          {
+            PyErr_NoMemory ();
+            goto fail;
+          }
+      }
+
+      public_key = generated_public_key;
+    }
+
+  {
+    size_t len = strlen (public_key);
+
+    while (len > 0 && (public_key[len - 1] == '\n' || public_key[len - 1] == '\r' ||
+                       public_key[len - 1] == ' ' || public_key[len - 1] == '\t'))
+      len--;
+
+    if (len == 0)
+      {
+        PyErr_SetString (PyExc_ValueError, "public_key must not be empty");
+        goto fail;
+      }
+
+    if (memchr (public_key, '\n', len) != NULL || memchr (public_key, '\r', len) != NULL)
+      {
+        PyErr_SetString (PyExc_ValueError,
+                         "public_key must be a single authorized_keys line");
+        goto fail;
+      }
+
+    public_key_line = public_key;
+    public_key_len = len;
   }
 
   key_parent = choose_key_parent (workspace);
@@ -2826,7 +2869,6 @@ interactive_start (const char *public_key,
     INTERACTIVE_STEP (bwrap_options_set_command (opts, 8, command, &error));
   }
 
-  Py_BEGIN_ALLOW_THREADS
   liveness_fd = module_liveness_fd ();
   if (liveness_fd < 0)
     {
@@ -2834,6 +2876,7 @@ interactive_start (const char *public_key,
       goto fail;
     }
 
+  Py_BEGIN_ALLOW_THREADS
   forking_supervisor = 1;
   rc = bwrap_spawn_with_liveness (opts, liveness_fd, &pid, &error);
   forking_supervisor = 0;
@@ -2855,6 +2898,7 @@ interactive_start (const char *public_key,
     goto fail;
 
   sandbox->pid = pid;
+  sandbox->owner_pid = getpid ();
   sandbox->reaped = 0;
   sandbox->status = -1;
   sandbox->pidfd = sandbox_open_pidfd (pid);
@@ -2951,6 +2995,7 @@ fail:
   free (key_parent);
   free (host_public_key);
   free (workspace);
+  remove_client_key_dir (client_keys_dir, client_key);
   free (ssh_keygen);
   free (generated_public_key);
   free (client_keys_dir);
@@ -3016,6 +3061,7 @@ module_docker_image (PyObject *Py_UNUSED (self),
   bwrap_options *opts = NULL;
   PyObject *options_obj = NULL;
   PyObject *result = NULL;
+  int layers_owned = 0;
 
   if (!PyArg_ParseTupleAndKeywords (args, kwargs, "sO|zz", keywords,
                                     &image, &command, &workspace_arg,
@@ -3034,6 +3080,15 @@ module_docker_image (PyObject *Py_UNUSED (self),
       return PyErr_NoMemory ();
     }
 
+  /* Checked before anything is created: a rejected argument must not leave
+   * a directory behind. */
+  if (writable_arg != NULL && writable_arg[0] != '/')
+    {
+      PyErr_Format (PyExc_ValueError,
+                    "the writable directory must be an absolute path: %s", writable_arg);
+      goto fail;
+    }
+
   if (writable_arg != NULL && mkdir_with_parents (writable_arg, 0755, TRUE) != 0)
     {
       PyErr_Format (PyExc_OSError, "the writable directory %s could not be created: %s",
@@ -3041,13 +3096,17 @@ module_docker_image (PyObject *Py_UNUSED (self),
       goto fail;
     }
 
-  /* From here on the options object owns the layer descriptors. */
+  /* A successful call hands the layer descriptors to the options object,
+   * which closes whatever the engine did not attach. A rejected call leaves
+   * them with us. */
   if (bwrap_options_set_rootfs_layers (opts, layer_fds, n_layers, writable_arg,
                                        &error) != 0)
     {
       raise_lib_error (error, "the layers could not be used");
       goto fail;
     }
+
+  layers_owned = 1;
 
   /* What an image root file system lacks and a program needs. */
   if (bwrap_options_proc (opts, "/proc", &error) != 0 ||
@@ -3090,6 +3149,12 @@ module_docker_image (PyObject *Py_UNUSED (self),
 fail:
   if (opts != NULL)
     bwrap_options_free (opts);
+
+  if (!layers_owned)
+    for (i = 0; i < n_layers; i++)
+      if (layer_fds[i] >= 0)
+        close (layer_fds[i]);
+
   return NULL;
 }
 

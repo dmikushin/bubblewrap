@@ -298,8 +298,7 @@ make_socket_dir (char **error)
 {
   const char *candidates[] = {
     getenv ("XDG_RUNTIME_DIR"),
-    NULL, /* /run/user/<uid>, filled in below */
-    "/var/tmp"
+    NULL /* /run/user/<uid>, filled in below */
   };
   cleanup_free char *run_user = NULL;
   size_t i;
@@ -326,8 +325,10 @@ make_socket_dir (char **error)
       free (template);
     }
 
-  set_error (error, "no directory to put the broker socket in: "
-             "tried $XDG_RUNTIME_DIR, /run/user/%u and /var/tmp", (unsigned) getuid ());
+  set_error (error, "no directory to put the broker socket in: tried "
+             "$XDG_RUNTIME_DIR and /run/user/%u; a persistent file system is "
+             "not used on purpose, because the socket would outlive a crash",
+             (unsigned) getuid ());
   return NULL;
 }
 
@@ -348,6 +349,10 @@ broker_path (void)
 
 static int
 receive_layers (int     listen_fd,
+                int     stderr_fd,
+                char    *log,
+                size_t  log_size,
+                size_t *log_used,
                 int    *layer_fds,
                 size_t  max_layers,
                 size_t *n_layers,
@@ -365,21 +370,51 @@ receive_layers (int     listen_fd,
   size_t count;
   size_t i;
   int connection;
-  struct pollfd pfd;
+  struct pollfd pfds[2];
   int ready;
+  int stderr_open = stderr_fd >= 0;
 
-  pfd.fd = listen_fd;
-  pfd.events = POLLIN;
+  pfds[0].fd = listen_fd;
+  pfds[0].events = POLLIN;
+  pfds[1].fd = stderr_fd;
+  pfds[1].events = POLLIN;
 
-  do
-    ready = poll (&pfd, 1, BROKER_TIMEOUT_MS);
-  while (ready < 0 && errno == EINTR);
+  for (;;)
+    {
+      int poll_count = stderr_open ? 2 : 1;
 
-  if (ready == 0)
-    return set_error (error, "the broker did not connect within %d seconds",
-                      BROKER_TIMEOUT_MS / 1000);
-  if (ready < 0)
-    return set_error (error, "waiting for the broker failed: %s", strerror (errno));
+      pfds[0].revents = 0;
+      pfds[1].revents = 0;
+
+      do
+        ready = poll (pfds, poll_count, BROKER_TIMEOUT_MS);
+      while (ready < 0 && errno == EINTR);
+
+      if (ready == 0)
+        return set_error (error, "the broker did not connect within %d seconds",
+                          BROKER_TIMEOUT_MS / 1000);
+      if (ready < 0)
+        return set_error (error, "waiting for the broker failed: %s", strerror (errno));
+
+      if (pfds[0].revents & POLLIN)
+        break;
+
+      if (stderr_open && pfds[1].revents != 0)
+        {
+          ssize_t n = read (stderr_fd, log + *log_used, log_size - *log_used - 1);
+
+          if (n > 0)
+            *log_used += (size_t) n;
+          else if (n == 0 || (n < 0 && errno != EINTR && errno != EAGAIN))
+            {
+              /* docker has nothing more to say: it is gone, and it never
+               * connected. Waiting for the timeout would only hide why. */
+              log[*log_used] = '\0';
+              return set_error (error, "the broker did not start: %s",
+                                *log_used > 0 ? log : "no output from docker");
+            }
+        }
+    }
 
   connection = accept (listen_fd, NULL, NULL);
   if (connection < 0)
@@ -537,11 +572,14 @@ bwrap_docker_resolve_layers (const char *reference,
     {
       char *const argv[] = {
         (char *) "docker", "run", "--rm", "--cap-add", "SYS_ADMIN",
+        /* Without an explicit entrypoint the image would run its own
+         * program as root, with CAP_SYS_ADMIN and read access to the layers
+         * of every image on the host. */
+        "--entrypoint", "/bwrap-docker-broker",
         "-v", mount_snapshotter,
         "-v", mount_socket,
         "-v", mount_broker,
         (char *) reference,
-        "/bwrap-docker-broker",
         "/snap/metadata.db", "/snap/snapshots", "/sock/broker.sock",
         qualified,
         NULL
@@ -560,7 +598,8 @@ bwrap_docker_resolve_layers (const char *reference,
   close (stderr_pipe[1]);
   stderr_pipe[1] = -1;
 
-  rc = receive_layers (listen_fd, layer_fds, max_layers, n_layers, error);
+  rc = receive_layers (listen_fd, stderr_pipe[0], broker_log, sizeof (broker_log),
+                       &log_used, layer_fds, max_layers, n_layers, error);
 
   /* Whatever the broker said is the explanation of a failure. */
   for (;;)

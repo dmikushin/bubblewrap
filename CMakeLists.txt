@@ -145,6 +145,9 @@ if(BWRAP_DOCKER)
     RUNTIME_OUTPUT_DIRECTORY ${CMAKE_CURRENT_BINARY_DIR}/libexec
   )
   target_compile_options(bwrap_docker_broker PRIVATE ${BWRAP_WARNINGS})
+  # The broker runs inside the target image, which may have an older libc or
+  # none at all; a static binary is the only thing that runs everywhere.
+  target_link_options(bwrap_docker_broker PRIVATE -static)
 
   add_library(bwrap_docker STATIC src/bwrap-docker.c)
   set_target_properties(bwrap_docker PROPERTIES POSITION_INDEPENDENT_CODE ON)
@@ -387,6 +390,7 @@ if(BWRAP_TESTS)
     add_test(NAME test-docker-image
       COMMAND ${CMAKE_CURRENT_SOURCE_DIR}/tests/test-docker-image.sh
               $<TARGET_FILE:bwrap>)
+    set_tests_properties(test-docker-image PROPERTIES SKIP_RETURN_CODE 77)
   endif()
   set(script_tests
     test-run.sh
@@ -428,7 +432,8 @@ if(BWRAP_TESTS)
       add_test(NAME example/${example}
         COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/examples/${example})
       set_tests_properties(example/${example} PROPERTIES
-        ENVIRONMENT "PYTHONPATH=$<TARGET_FILE_DIR:bwrap_python>")
+        ENVIRONMENT "PYTHONPATH=$<TARGET_FILE_DIR:bwrap_python>"
+        SKIP_RETURN_CODE 77)
     endforeach()
 
     if(TARGET bwrap_ssh_init)
