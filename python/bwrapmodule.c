@@ -24,7 +24,6 @@
 #define PY_SSIZE_T_CLEAN
 #include <Python.h>
 
-#include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <limits.h>
@@ -34,6 +33,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/socket.h>
+#include <sys/mman.h>
 #include <sys/stat.h>
 #include <sys/syscall.h>
 #include <sys/types.h>
@@ -689,141 +689,11 @@ typedef struct
   PyObject *options; /* keeps the bwrap_options alive for the sandbox */
   /* Interactive sandboxes only; port is -1 otherwise. */
   int      port;
-  char    *host_key_path; /* owned */
-  char    *workspace;     /* owned */
-  char    *private_dir;   /* owned */
+  char    *host_public_key; /* owned */
+  char    *workspace;       /* owned */
 } SandboxObject;
 
 static PyTypeObject SandboxType;
-
-static void
-signal_process_tree (pid_t root,
-                     int   sig)
-{
-  struct entry
-  {
-    pid_t pid;
-    pid_t ppid;
-  };
-  struct entry *entries = NULL;
-  size_t n_entries = 0;
-  size_t capacity = 0;
-  pid_t *targets = NULL;
-  size_t n_targets = 0;
-  DIR *proc;
-  struct dirent *dirent;
-  size_t i, scanned;
-
-  proc = opendir ("/proc");
-  if (proc == NULL)
-    {
-      kill (root, sig);
-      return;
-    }
-
-  while ((dirent = readdir (proc)) != NULL)
-    {
-      char path[64];
-      char stat[4096];
-      char *close_paren;
-      char *field;
-      int fd;
-      ssize_t len;
-      pid_t pid;
-      pid_t ppid;
-
-      if (dirent->d_name[0] < '1' || dirent->d_name[0] > '9')
-        continue;
-
-      pid = (pid_t) strtol (dirent->d_name, NULL, 10);
-      if (pid <= 0)
-        continue;
-
-      snprintf (path, sizeof (path), "/proc/%d/stat", (int) pid);
-      fd = open (path, O_RDONLY | O_CLOEXEC);
-      if (fd < 0)
-        continue;
-
-      len = read (fd, stat, sizeof (stat) - 1);
-      close (fd);
-      if (len <= 0)
-        continue;
-      stat[len] = '\0';
-
-      /* The command name may contain spaces and parentheses, so the
-       * fields are counted from the last closing parenthesis: the state
-       * character comes first, the parent pid second. */
-      close_paren = strrchr (stat, ')');
-      if (close_paren == NULL)
-        continue;
-
-      field = close_paren + 1;
-      while (*field == ' ')
-        field++;
-      field++; /* the state character */
-      while (*field == ' ')
-        field++;
-
-      ppid = (pid_t) strtol (field, NULL, 10);
-
-      if (n_entries == capacity)
-        {
-          size_t new_capacity = capacity == 0 ? 64 : capacity * 2;
-          struct entry *grown = PyMem_Realloc (entries, new_capacity * sizeof (struct entry));
-
-          if (grown == NULL)
-            break;
-
-          entries = grown;
-          capacity = new_capacity;
-        }
-
-      entries[n_entries].pid = pid;
-      entries[n_entries].ppid = ppid;
-      n_entries++;
-    }
-
-  closedir (proc);
-
-  /* Every process whose ancestry leads to root, so that killing the
-   * sandbox does not leave the processes inside it behind. */
-  targets = PyMem_Calloc (n_entries + 1, sizeof (pid_t));
-  if (targets != NULL)
-    {
-      targets[n_targets++] = root;
-
-      for (scanned = 0; scanned < n_targets; scanned++)
-        for (i = 0; i < n_entries; i++)
-          {
-            size_t j;
-            int known = 0;
-
-            if (entries[i].ppid != targets[scanned])
-              continue;
-
-            for (j = 0; j < n_targets; j++)
-              if (targets[j] == entries[i].pid)
-                {
-                  known = 1;
-                  break;
-                }
-
-            if (!known)
-              targets[n_targets++] = entries[i].pid;
-          }
-
-      for (i = 0; i < n_targets; i++)
-        kill (targets[i], sig);
-
-      PyMem_Free (targets);
-    }
-  else
-    {
-      kill (root, sig);
-    }
-
-  PyMem_Free (entries);
-}
 
 static int
 sandbox_try_reap (SandboxObject *self,
@@ -1009,12 +879,18 @@ Sandbox_wait (SandboxObject *self,
   }
 }
 
+/* Only the supervisor is signalled. Every sandbox this module starts has
+ * its own pid namespace and PR_SET_PDEATHSIG (--die-with-parent), so when
+ * the supervisor dies the kernel kills the sandbox init and then every
+ * process of the namespace with it - including processes that have
+ * daemonized themselves and would no longer be visible to a scan of
+ * /proc. */
 static PyObject *
 Sandbox_terminate (SandboxObject *self,
                    PyObject      *Py_UNUSED (ignored))
 {
   if (!self->reaped)
-    signal_process_tree (self->pid, SIGTERM);
+    kill (self->pid, SIGTERM);
 
   Py_RETURN_NONE;
 }
@@ -1024,7 +900,7 @@ Sandbox_kill (SandboxObject *self,
               PyObject      *Py_UNUSED (ignored))
 {
   if (!self->reaped)
-    signal_process_tree (self->pid, SIGKILL);
+    kill (self->pid, SIGKILL);
 
   Py_RETURN_NONE;
 }
@@ -1116,13 +992,13 @@ Sandbox_port_get (SandboxObject *self,
 }
 
 static PyObject *
-Sandbox_host_key_path_get (SandboxObject *self,
-                           void          *Py_UNUSED (closure))
+Sandbox_host_public_key_get (SandboxObject *self,
+                             void          *Py_UNUSED (closure))
 {
-  if (self->host_key_path == NULL)
+  if (self->host_public_key == NULL)
     Py_RETURN_NONE;
 
-  return PyUnicode_FromString (self->host_key_path);
+  return PyUnicode_FromString (self->host_public_key);
 }
 
 static PyObject *
@@ -1133,16 +1009,6 @@ Sandbox_workspace_get (SandboxObject *self,
     Py_RETURN_NONE;
 
   return PyUnicode_FromString (self->workspace);
-}
-
-static PyObject *
-Sandbox_private_dir_get (SandboxObject *self,
-                         void          *Py_UNUSED (closure))
-{
-  if (self->private_dir == NULL)
-    Py_RETURN_NONE;
-
-  return PyUnicode_FromString (self->private_dir);
 }
 
 static PyObject *
@@ -1207,9 +1073,11 @@ static PyMethodDef Sandbox_methods[] = {
     "wait(timeout=None)\n--\n\nWait for the sandbox and return its exit status; with a\n"
     "timeout in seconds, return None if the sandbox is still running." },
   { "terminate", (PyCFunction) Sandbox_terminate, METH_NOARGS,
-    "terminate()\n--\n\nSend SIGTERM to the sandbox and to the processes inside it." },
+    "terminate()\n--\n\nSend SIGTERM to the supervisor of the sandbox. The sandbox has its own\n"
+    "pid namespace and dies with its supervisor, so everything inside it goes away too." },
   { "kill", (PyCFunction) Sandbox_kill, METH_NOARGS,
-    "kill()\n--\n\nSend SIGKILL to the sandbox and to the processes inside it." },
+    "kill()\n--\n\nSend SIGKILL to the supervisor of the sandbox, and with it to everything\n"
+    "inside it." },
 #ifdef BWRAP_HAVE_SSH
   { "wait_ready", (PyCFunction) (void (*) (void)) Sandbox_wait_ready, METH_VARARGS | METH_KEYWORDS,
     "wait_ready(timeout=30.0)\n--\n\nWait until the SSH server of an interactive sandbox accepts\n"
@@ -1225,12 +1093,11 @@ static PyGetSetDef Sandbox_getset[] = {
 #ifdef BWRAP_HAVE_SSH
   { "port", (getter) Sandbox_port_get, NULL,
     "TCP port of the SSH server of an interactive sandbox on the host loopback.", NULL },
-  { "host_key_path", (getter) Sandbox_host_key_path_get, NULL,
-    "Path of the host key generated for this sandbox.", NULL },
+  { "host_public_key", (getter) Sandbox_host_public_key_get, NULL,
+    "The ssh-ed25519 public key of the host key generated for this sandbox; put it in\n"
+    "known_hosts as \"[127.0.0.1]:<port> <key>\" to pin it.", NULL },
   { "workspace", (getter) Sandbox_workspace_get, NULL,
     "Host directory bind-mounted writable at ~/work inside the sandbox.", NULL },
-  { "private_dir", (getter) Sandbox_private_dir_get, NULL,
-    "Host directory holding the host key and the authorized_keys of this sandbox.", NULL },
 #endif
   { NULL, NULL, NULL, NULL, NULL }
 };
@@ -1243,12 +1110,10 @@ Sandbox_dealloc (SandboxObject *self)
   Py_XDECREF (self->options);
   self->options = NULL;
 
-  free (self->host_key_path);
-  self->host_key_path = NULL;
+  free (self->host_public_key);
+  self->host_public_key = NULL;
   free (self->workspace);
   self->workspace = NULL;
-  free (self->private_dir);
-  self->private_dir = NULL;
 
   Py_TYPE (self)->tp_free ((PyObject *) self);
 }
@@ -1305,7 +1170,12 @@ default_options (void)
   if (failed ||
       bwrap_options_tmpfs (opts, "/tmp", &error) != 0 ||
       bwrap_options_proc (opts, "/proc", &error) != 0 ||
-      bwrap_options_dev (opts, "/dev", &error) != 0)
+      bwrap_options_dev (opts, "/dev", &error) != 0 ||
+      /* The sandbox gets its own pid namespace and dies with its
+       * supervisor: killing the supervisor then tears down everything
+       * inside, including processes that have daemonized themselves. */
+      bwrap_options_unshare (opts, BWRAP_UNSHARE_PID, &error) != 0 ||
+      bwrap_options_die_with_parent (opts, &error) != 0)
     {
       PyObject *exception = raise_lib_error (error, "the default sandbox could not be built");
 
@@ -1477,6 +1347,141 @@ run_program (const char  *path,
   return WIFEXITED (status) ? WEXITSTATUS (status) : -1;
 }
 
+/* Runs a program directly, without a shell, and returns its exit status, or
+ * -1 if it could not be run. Its standard output is collected into
+ * *output, a malloc()ed NUL-terminated string, or NULL when the program
+ * printed nothing. */
+static int
+run_program_capture (const char  *path,
+                     char *const  argv[],
+                     char        **output)
+{
+  int pipe_fds[2];
+  pid_t pid;
+  int status = 0;
+  char *buffer = NULL;
+  size_t len = 0;
+  size_t capacity = 0;
+
+  *output = NULL;
+
+  if (pipe (pipe_fds) != 0)
+    return -1;
+
+  pid = fork ();
+  if (pid < 0)
+    {
+      close (pipe_fds[0]);
+      close (pipe_fds[1]);
+      return -1;
+    }
+
+  if (pid == 0)
+    {
+      int devnull = open ("/dev/null", O_RDWR);
+
+      close (pipe_fds[0]);
+      dup2 (pipe_fds[1], STDOUT_FILENO);
+      if (devnull >= 0)
+        {
+          dup2 (devnull, STDERR_FILENO);
+          if (devnull > 2)
+            close (devnull);
+        }
+      if (pipe_fds[1] > 2)
+        close (pipe_fds[1]);
+
+      execv (path, argv);
+      _exit (127);
+    }
+
+  close (pipe_fds[1]);
+
+  for (;;)
+    {
+      char chunk[512];
+      ssize_t n = read (pipe_fds[0], chunk, sizeof (chunk));
+
+      if (n < 0)
+        {
+          if (errno == EINTR)
+            continue;
+          break;
+        }
+      if (n == 0)
+        break;
+
+      if (len + (size_t) n + 1 > capacity)
+        {
+          size_t new_capacity = capacity == 0 ? 1024 : capacity * 2;
+          char *grown;
+
+          while (len + (size_t) n + 1 > new_capacity)
+            new_capacity *= 2;
+
+          grown = realloc (buffer, new_capacity);
+          if (grown == NULL)
+            break;
+
+          buffer = grown;
+          capacity = new_capacity;
+        }
+
+      memcpy (buffer + len, chunk, (size_t) n);
+      len += (size_t) n;
+      buffer[len] = '\0';
+    }
+
+  close (pipe_fds[0]);
+
+  while (waitpid (pid, &status, 0) == -1)
+    {
+      if (errno != EINTR)
+        break;
+    }
+
+  *output = buffer;
+  return WIFEXITED (status) ? WEXITSTATUS (status) : -1;
+}
+
+/* The ssh-ed25519 line of dropbearkey -y output, as a malloc()ed string, or
+ * NULL when the output has no such line. */
+static char *
+extract_public_key_line (const char *output)
+{
+  const char *line = output;
+
+  while (line != NULL && *line != '\0')
+    {
+      const char *end = strchr (line, '\n');
+      size_t len = end != NULL ? (size_t) (end - line) : strlen (line);
+
+      while (len > 0 && (line[len - 1] == ' ' || line[len - 1] == '\r' ||
+                         line[len - 1] == '\t'))
+        len--;
+
+      if (len > strlen ("ssh-ed25519 ") &&
+          strncmp (line, "ssh-ed25519 ", strlen ("ssh-ed25519 ")) == 0)
+        {
+          char *key = malloc (len + 1);
+
+          if (key == NULL)
+            {
+              PyErr_NoMemory ();
+              return NULL;
+            }
+
+          memcpy (key, line, len);
+          key[len] = '\0';
+          return key;
+        }
+
+      line = end != NULL ? end + 1 : NULL;
+    }
+
+  return NULL;
+}
+
 /* A port that is free right now on the host loopback. The port is released
  * again immediately, so another process may take it before the sandbox
  * binds it; pass an explicit port when that matters. */
@@ -1587,30 +1592,85 @@ parent_dir (const char *path)
   return parent;
 }
 
+/* Where the host key is generated: the per-user runtime directory, which is
+ * normally a tmpfs, so that the key never touches a persistent file system
+ * even for the moment before it is read into a descriptor. */
+static char *
+choose_key_parent (const char *workspace)
+{
+  const char *runtime_dir = getenv ("XDG_RUNTIME_DIR");
+  struct stat info;
+  char path[64];
+
+  if (runtime_dir != NULL && runtime_dir[0] == '/' &&
+      stat (runtime_dir, &info) == 0 && S_ISDIR (info.st_mode))
+    return strdup (runtime_dir);
+
+  snprintf (path, sizeof (path), "/run/user/%u", (unsigned) getuid ());
+  if (stat (path, &info) == 0 && S_ISDIR (info.st_mode))
+    return strdup (path);
+
+  return parent_dir (workspace);
+}
+
+/* Removes the host key, the public key file dropbearkey writes next to it
+ * and the directory that held them. */
+static void
+remove_key_dir (const char *key_dir,
+                const char *host_key)
+{
+  if (host_key != NULL)
+    {
+      size_t len = strlen (host_key) + sizeof (".pub");
+      char *public_key_file = malloc (len);
+
+      if (public_key_file != NULL)
+        {
+          snprintf (public_key_file, len, "%s.pub", host_key);
+          unlink (public_key_file);
+          free (public_key_file);
+        }
+
+      unlink (host_key);
+    }
+
+  if (key_dir != NULL)
+    rmdir (key_dir);
+}
+
 #define INTERACTIVE_STEP(call) \
   do { \
     if ((call) != 0) \
       goto fail; \
   } while (0)
 
-/* interactive(public_key, port=None, workspace=None, init_path=None,
+/* interactive(public_key, workspace, port=None, init_path=None,
  *              keygen_path=None)
  *
  * Starts a sandbox whose init process IS an SSH server (dropbear linked into
  * bwrap-ssh-init), reachable on the host loopback. The server must not run
  * as root: an unprivileged user namespace denies setgroups(), so the login
- * user is the calling user and the server runs as that same uid. */
+ * user is the calling user and the server runs as that same uid.
+ *
+ * Nothing is left on the host file system when this returns: the host key is
+ * generated in a private directory, read into a descriptor and the directory
+ * removed before the sandbox starts, and authorized_keys never touches the
+ * disk at all. The workspace belongs to the caller: it is created when it
+ * does not exist and is never removed here. */
 static PyObject *
 module_interactive (PyObject *Py_UNUSED (self),
                     PyObject *args,
                     PyObject *kwargs)
 {
   static char *keywords[] = {
-    "public_key", "port", "workspace", "init_path", "keygen_path", NULL
+    "public_key", "workspace", "port", "init_path", "keygen_path", NULL
+  };
+  static const char *const host_directories[] = {
+    "/usr", "/bin", "/sbin", "/lib", "/lib64", "/etc"
   };
   const char *public_key = NULL;
-  PyObject *port_obj = Py_None;
   const char *workspace_arg = NULL;
+  PyObject *port_obj = Py_None;
   const char *init_arg = NULL;
   const char *keygen_arg = NULL;
   const char *init_path;
@@ -1620,28 +1680,37 @@ module_interactive (PyObject *Py_UNUSED (self),
   bwrap_options *opts = NULL;
   char *error = NULL;
   char *workspace = NULL;
-  char *private_dir = NULL;
+  char *key_parent = NULL;
+  char *key_dir = NULL;
   char *host_key = NULL;
-  char *authorized_keys = NULL;
+  char *host_public_key = NULL;
   char *ssh_dir = NULL;
   char *keys_dest = NULL;
   char *work_mount = NULL;
   char *port_argument = NULL;
+  int host_key_fd = -1;
   int keys_fd = -1;
   int port = -1;
   pid_t pid = -1;
   int rc;
+  size_t i;
   PyObject *result = NULL;
   SandboxObject *sandbox = NULL;
 
-  if (!PyArg_ParseTupleAndKeywords (args, kwargs, "s|Ozzz", keywords,
-                                    &public_key, &port_obj, &workspace_arg,
+  if (!PyArg_ParseTupleAndKeywords (args, kwargs, "ss|Ozz", keywords,
+                                    &public_key, &workspace_arg, &port_obj,
                                     &init_arg, &keygen_arg))
     return NULL;
 
   if (public_key[0] == '\0')
     {
       PyErr_SetString (PyExc_ValueError, "public_key must not be empty");
+      return NULL;
+    }
+
+  if (workspace_arg[0] == '\0')
+    {
+      PyErr_SetString (PyExc_ValueError, "workspace must not be empty");
       return NULL;
     }
 
@@ -1690,59 +1759,48 @@ module_interactive (PyObject *Py_UNUSED (self),
       return NULL;
     }
 
-  if (workspace_arg != NULL && workspace_arg[0] != '\0')
-    {
-      struct stat info;
-
-      if (mkdir (workspace_arg, 0700) != 0 && errno != EEXIST)
-        {
-          PyErr_SetFromErrnoWithFilename (PyExc_OSError, workspace_arg);
-          return NULL;
-        }
-
-      if (stat (workspace_arg, &info) != 0 || !S_ISDIR (info.st_mode))
-        {
-          PyErr_Format (PyExc_OSError, "%s is not a directory", workspace_arg);
-          return NULL;
-        }
-
-      workspace = strdup (workspace_arg);
-      if (workspace == NULL)
-        return PyErr_NoMemory ();
-    }
-  else
-    {
-      const char *runtime_dir = getenv ("XDG_RUNTIME_DIR");
-      const char *parent = home;
-
-      if (runtime_dir != NULL && runtime_dir[0] == '/')
-        {
-          struct stat info;
-
-          if (stat (runtime_dir, &info) == 0 && S_ISDIR (info.st_mode))
-            parent = runtime_dir;
-        }
-
-      workspace = make_private_dir (parent, "bwrap-workspace-");
-      if (workspace == NULL)
-        return NULL;
-    }
-
+  /* The workspace is the caller's directory; the module never creates one
+   * of its own and never removes one. */
   {
-    char *workspace_parent = parent_dir (workspace);
+    struct stat info;
 
-    if (workspace_parent == NULL)
-      goto fail;
+    if (mkdir (workspace_arg, 0700) != 0 && errno != EEXIST)
+      {
+        PyErr_SetFromErrnoWithFilename (PyExc_OSError, workspace_arg);
+        return NULL;
+      }
 
-    private_dir = make_private_dir (workspace_parent, ".bwrap-ssh-");
-    free (workspace_parent);
-    if (private_dir == NULL)
-      goto fail;
+    if (stat (workspace_arg, &info) != 0)
+      {
+        PyErr_SetFromErrnoWithFilename (PyExc_OSError, workspace_arg);
+        return NULL;
+      }
+
+    if (!S_ISDIR (info.st_mode))
+      {
+        PyErr_Format (PyExc_OSError, "%s is not a directory", workspace_arg);
+        return NULL;
+      }
+
+    workspace = strdup (workspace_arg);
+    if (workspace == NULL)
+      return PyErr_NoMemory ();
   }
 
-  host_key = join_path (private_dir, "hostkey");
-  authorized_keys = join_path (private_dir, "authorized_keys");
-  if (host_key == NULL || authorized_keys == NULL)
+  key_parent = choose_key_parent (workspace);
+  if (key_parent == NULL)
+    {
+      if (!PyErr_Occurred ())
+        PyErr_NoMemory ();
+      goto fail;
+    }
+
+  key_dir = make_private_dir (key_parent, "bwrap-ssh-");
+  if (key_dir == NULL)
+    goto fail;
+
+  host_key = join_path (key_dir, "hostkey");
+  if (host_key == NULL)
     goto fail;
 
   {
@@ -1756,40 +1814,103 @@ module_interactive (PyObject *Py_UNUSED (self),
 
     if (rc != 0)
       {
-        PyErr_Format (PyExc_OSError, "%s could not generate a host key in %s",
-                      keygen_path, private_dir);
+        PyErr_Format (PyExc_OSError, "%s could not generate a host key", keygen_path);
         goto fail;
       }
   }
 
   {
-    int out = open (authorized_keys, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0600);
-    ssize_t written;
+    char *const pubkey_argv[] = {
+      (char *) keygen_path, "-y", "-f", host_key, NULL
+    };
+    char *output = NULL;
 
-    if (out < 0)
+    Py_BEGIN_ALLOW_THREADS
+    rc = run_program_capture (keygen_path, pubkey_argv, &output);
+    Py_END_ALLOW_THREADS
+
+    if (rc != 0 || output == NULL)
       {
-        PyErr_SetFromErrnoWithFilename (PyExc_OSError, authorized_keys);
+        free (output);
+        PyErr_Format (PyExc_OSError, "%s could not print the public key of the host key",
+                      keygen_path);
         goto fail;
       }
 
-    written = write (out, public_key, strlen (public_key));
-    if (written >= 0)
-      written = write (out, "\n", 1);
-    close (out);
+    host_public_key = extract_public_key_line (output);
+    free (output);
 
-    if (written < 0)
+    if (host_public_key == NULL)
       {
-        PyErr_SetFromErrnoWithFilename (PyExc_OSError, authorized_keys);
+        if (!PyErr_Occurred ())
+          PyErr_Format (PyExc_OSError, "%s printed no ssh-ed25519 public key", keygen_path);
         goto fail;
       }
   }
 
-  keys_fd = open (authorized_keys, O_RDONLY | O_CLOEXEC);
-  if (keys_fd < 0)
+  host_key_fd = open (host_key, O_RDONLY | O_CLOEXEC);
+  if (host_key_fd < 0)
     {
-      PyErr_SetFromErrnoWithFilename (PyExc_OSError, authorized_keys);
+      PyErr_SetFromErrnoWithFilename (PyExc_OSError, host_key);
       goto fail;
     }
+
+  /* The descriptor keeps the key; nothing of it stays on the host. */
+  remove_key_dir (key_dir, host_key);
+  free (host_key);
+  host_key = NULL;
+  free (key_dir);
+  key_dir = NULL;
+  free (key_parent);
+  key_parent = NULL;
+
+  /* authorized_keys exists only in memory. */
+  keys_fd = memfd_create ("authorized_keys", MFD_CLOEXEC);
+  if (keys_fd < 0)
+    {
+      PyErr_SetFromErrno (PyExc_OSError);
+      goto fail;
+    }
+
+  {
+    size_t len = strlen (public_key);
+    char *line = malloc (len + 2);
+    size_t written = 0;
+
+    if (line == NULL)
+      {
+        PyErr_NoMemory ();
+        goto fail;
+      }
+
+    memcpy (line, public_key, len);
+    line[len] = '\n';
+    line[len + 1] = '\0';
+
+    while (written < len + 1)
+      {
+        ssize_t n = write (keys_fd, line + written, len + 1 - written);
+
+        if (n < 0)
+          {
+            if (errno == EINTR)
+              continue;
+            free (line);
+            PyErr_SetFromErrno (PyExc_OSError);
+            goto fail;
+          }
+
+        written += (size_t) n;
+      }
+
+    free (line);
+
+    if (lseek (keys_fd, 0, SEEK_SET) < 0)
+      {
+        PyErr_SetFromErrno (PyExc_OSError);
+        goto fail;
+      }
+  }
 
   ssh_dir = join_path (home, ".ssh");
   work_mount = join_path (home, "work");
@@ -1824,7 +1945,9 @@ module_interactive (PyObject *Py_UNUSED (self),
   /* Without this the sandbox init would outlive its supervisor and keep
    * the port bound. */
   INTERACTIVE_STEP (bwrap_options_die_with_parent (opts, &error));
-  INTERACTIVE_STEP (bwrap_options_ro_bind (opts, "/", "/", 0, &error));
+  for (i = 0; i < sizeof (host_directories) / sizeof (host_directories[0]); i++)
+    INTERACTIVE_STEP (bwrap_options_ro_bind (opts, host_directories[i],
+                                             host_directories[i], 1, &error));
   INTERACTIVE_STEP (bwrap_options_tmpfs (opts, "/tmp", &error));
   INTERACTIVE_STEP (bwrap_options_proc (opts, "/proc", &error));
   INTERACTIVE_STEP (bwrap_options_dev (opts, "/dev", &error));
@@ -1834,7 +1957,8 @@ module_interactive (PyObject *Py_UNUSED (self),
   INTERACTIVE_STEP (bwrap_options_bind (opts, workspace, work_mount, 0, &error));
   INTERACTIVE_STEP (bwrap_options_tmpfs (opts, "/run", &error));
   INTERACTIVE_STEP (bwrap_options_dir (opts, "/run/bwrap-ssh", &error));
-  INTERACTIVE_STEP (bwrap_options_ro_bind (opts, host_key, "/run/bwrap-ssh/hostkey", 0, &error));
+  INTERACTIVE_STEP (bwrap_options_ro_bind_data (opts, host_key_fd,
+                                                "/run/bwrap-ssh/hostkey", &error));
   INTERACTIVE_STEP (bwrap_options_ro_bind (opts, init_path, "/run/bwrap-ssh/init", 0, &error));
 
   {
@@ -1861,6 +1985,7 @@ module_interactive (PyObject *Py_UNUSED (self),
   sandbox->pid = pid;
   sandbox->reaped = 0;
   sandbox->status = -1;
+  sandbox->port = port;
   {
     PyObject *options_obj = Options_from_pointer (opts);
 
@@ -1873,24 +1998,22 @@ module_interactive (PyObject *Py_UNUSED (self),
     sandbox->options = options_obj;
   }
 
-  sandbox->port = port;
-  sandbox->host_key_path = host_key;
+  sandbox->host_public_key = host_public_key;
   sandbox->workspace = workspace;
-  sandbox->private_dir = private_dir;
-  host_key = NULL;
+  host_public_key = NULL;
   workspace = NULL;
-  private_dir = NULL;
 
   result = (PyObject *) sandbox;
 
-  /* The sandboxed processes have their own copy of the descriptor. */
+  /* The sandboxed processes have their own copy of the descriptors. */
   close (keys_fd);
   keys_fd = -1;
+  close (host_key_fd);
+  host_key_fd = -1;
   free (port_argument);
   free (ssh_dir);
   free (keys_dest);
   free (work_mount);
-  free (authorized_keys);
   return result;
 
 fail:
@@ -1898,15 +2021,19 @@ fail:
     kill (pid, SIGKILL); /* the sandbox was started but could not be handed back */
   if (keys_fd >= 0)
     close (keys_fd);
+  if (host_key_fd >= 0)
+    close (host_key_fd);
   if (opts != NULL)
     bwrap_options_free (opts);
+  remove_key_dir (key_dir, host_key);
   free (port_argument);
   free (ssh_dir);
   free (keys_dest);
   free (work_mount);
   free (host_key);
-  free (authorized_keys);
-  free (private_dir);
+  free (key_dir);
+  free (key_parent);
+  free (host_public_key);
   free (workspace);
 
   if (error != NULL)
@@ -1950,11 +2077,14 @@ static PyMethodDef module_methods[] = {
     "text through /bin/sh -c and return a Sandbox immediately." },
 #ifdef BWRAP_HAVE_SSH
   { "interactive", (PyCFunction) (void (*) (void)) module_interactive, METH_VARARGS | METH_KEYWORDS,
-    "interactive(public_key, port=None, workspace=None, init_path=None, keygen_path=None)\n--\n\n"
+    "interactive(public_key, workspace, port=None, init_path=None, keygen_path=None)\n--\n\n"
     "Start a background sandbox whose init process is an SSH server, reachable on\n"
     "127.0.0.1:port, and return a Sandbox immediately. public_key is the authorized_keys\n"
-    "line of the caller; the login user is the calling user. The Sandbox has .port,\n"
-    ".host_key_path, .workspace, .private_dir and .wait_ready(timeout=30.0)." },
+    "line of the caller; the login user is the calling user. workspace is a host directory\n"
+    "the sandbox may write to; it is created when missing and never removed by the module.\n"
+    "Nothing else is left on the host: the host key and authorized_keys exist only as\n"
+    "descriptors. The Sandbox has .port, .host_public_key, .workspace and\n"
+    ".wait_ready(timeout=30.0)." },
 #endif
   { "version", (PyCFunction) module_version, METH_NOARGS,
     "version()\n--\n\nThe version of bubblewrap this module was built against." },

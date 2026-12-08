@@ -33,12 +33,19 @@ class BackgroundSandboxTest(unittest.TestCase):
         atexit.register(mark)
 
     def shared_options(self):
+        """The same shape as the default sandbox: the directories a program
+        needs, on an otherwise empty root, with a pid namespace and
+        die_with_parent, which is what terminate() relies on."""
         options = bwrap.Options()
-        options.ro_bind("/", "/")
+        for path in ("/usr", "/bin", "/sbin", "/lib", "/lib64", "/etc"):
+            options.ro_bind(path, path, True)
         options.tmpfs("/tmp")
         options.proc("/proc")
         options.dev("/dev")
+        options.dir("/var/tmp")
         options.bind(self.tmpdir, "/var/tmp")
+        options.unshare(bwrap.UNSHARE_PID)
+        options.die_with_parent()
         return options
 
     def test_spawn_returns_while_the_sandbox_runs(self):
@@ -106,30 +113,76 @@ class BackgroundSandboxTest(unittest.TestCase):
         self.assertTrue(targets, "the sandbox must have listed its own descriptors")
         self.assertNotIn(os.path.realpath(self.parent_only), targets)
 
+    def processes_with_tag(self, tag):
+        """Every process whose command line contains tag."""
+        found = []
+        for entry in os.listdir("/proc"):
+            if not entry.isdigit():
+                continue
+            try:
+                with open("/proc/%s/cmdline" % entry, "rb") as cmdline:
+                    if tag.encode() in cmdline.read():
+                        found.append(int(entry))
+            except OSError:
+                continue
+        return found
+
     def test_terminate_stops_the_sandbox_and_the_processes_inside_it(self):
+        """Including a daemon: a process that left the process tree of the
+        sandbox must not outlive terminate() either."""
+        tag = "bwrap-pytest-terminate-%d" % os.getpid()
+        # The sandbox sees self.tmpdir at /var/tmp, so the marker it creates
+        # is /var/tmp/started-<tag> inside and self.tmpdir/started-<tag> on
+        # the host.
+        started = os.path.join(self.tmpdir, "started-%s" % tag)
         options = self.shared_options()
+        # The daemon is a shell loop rather than a single command: /bin/sh
+        # replaces itself with "sleep" for a one-command script, and the tag
+        # would disappear from its command line.
         sandbox = bwrap.spawn(
             ["/bin/sh", "-c",
-             "echo $$ > /var/tmp/inner-pid; sleep 300 & wait"],
+             'setsid nohup /bin/sh -c "while :; do sleep 5; done" %s '
+             '>/dev/null 2>&1 & '
+             'touch /var/tmp/started-%s; sleep 300' % (tag, tag)],
             options)
 
-        pid_file = os.path.join(self.tmpdir, "inner-pid")
         deadline = time.monotonic() + 10
-        while not os.path.exists(pid_file) and time.monotonic() < deadline:
+        while not os.path.exists(started) and time.monotonic() < deadline:
             time.sleep(0.05)
-        self.assertTrue(os.path.exists(pid_file), "the sandbox must have started")
+        self.assertTrue(os.path.exists(started), "the sandbox must have started")
 
-        with open(pid_file) as pid_stream:
-            inner_pid = int(pid_stream.read().strip())
+        deadline = time.monotonic() + 10
+        while not self.processes_with_tag(tag) and time.monotonic() < deadline:
+            time.sleep(0.05)
+        self.assertTrue(self.processes_with_tag(tag),
+                        "the daemon must be running before terminate()")
 
         sandbox.terminate()
         self.assertEqual(sandbox.wait(timeout=10), 128 + 15)
 
         deadline = time.monotonic() + 10
-        while os.path.exists("/proc/%d" % inner_pid) and time.monotonic() < deadline:
+        while self.processes_with_tag(tag) and time.monotonic() < deadline:
             time.sleep(0.05)
-        self.assertFalse(os.path.exists("/proc/%d" % inner_pid),
+        self.assertEqual(self.processes_with_tag(tag), [],
                          "no process of the sandbox may outlive terminate()")
+
+    def test_a_sandbox_survives_the_thread_that_spawned_it(self):
+        """die_with_parent is relative to the supervisor process, not to the
+        thread that called spawn()."""
+        box = {}
+
+        def spawner():
+            box["sandbox"] = bwrap.run_script("sleep 300")
+
+        thread = threading.Thread(target=spawner)
+        thread.start()
+        thread.join()
+
+        time.sleep(0.5)
+        self.assertIsNone(box["sandbox"].poll(),
+                          "the sandbox must outlive the thread that spawned it")
+        box["sandbox"].terminate()
+        box["sandbox"].wait(timeout=10)
 
     def test_the_supervisor_does_not_run_the_atexit_handlers(self):
         sandbox = bwrap.run_script("exit 0")

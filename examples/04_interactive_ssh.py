@@ -5,6 +5,9 @@ The init process of the sandbox is the SSH server itself, so there is no
 daemon to keep track of: the sandbox lives exactly as long as that process,
 and terminate() takes everything down with it. The login user is the user
 running this script, and the key below is authorized for it.
+
+The workspace is yours: it is the one directory the sandbox can write to,
+and nothing else is left on the host when the sandbox is gone.
 """
 
 import os
@@ -33,11 +36,12 @@ with open(client_key + ".pub") as public_key_file:
     public_key = public_key_file.read().strip()
 
 workspace = scratch_dir("bwrap-interactive-")
-sandbox = bwrap.interactive(public_key, workspace=workspace)
+sandbox = bwrap.interactive(public_key, workspace)
 
 print("supervisor pid:", sandbox.pid)
 print("ssh port on the host loopback:", sandbox.port)
 print("workspace inside the sandbox is ~/work:", sandbox.workspace)
+print("host key to pin:", sandbox.host_public_key)
 
 if not sandbox.wait_ready(timeout=30):
     print("the sandbox never started accepting connections")
@@ -51,10 +55,15 @@ if shutil.which("ssh") is None:
     print("SKIP: no ssh client to connect with")
 else:
     user = pwd.getpwuid(os.getuid()).pw_name
+    known_hosts = os.path.join(keys, "known_hosts")
+    with open(known_hosts, "w") as hosts:
+        hosts.write("[127.0.0.1]:%d %s\n" % (sandbox.port,
+                                              sandbox.host_public_key))
+
     result = subprocess.run(
         ["ssh", "-i", client_key,
-         "-o", "StrictHostKeyChecking=no",
-         "-o", "UserKnownHostsFile=/dev/null",
+         "-o", "StrictHostKeyChecking=yes",
+         "-o", "UserKnownHostsFile=" + known_hosts,
          "-p", str(sandbox.port),
          f"{user}@127.0.0.1",
          'echo "connected as $(id -un)"; '
@@ -70,5 +79,3 @@ sandbox.terminate()
 print("sandbox exit status after terminate():", sandbox.wait(timeout=10))
 print("files the session left in the workspace:",
       sorted(os.listdir(workspace)))
-print("host key of this sandbox:", sandbox.host_key_path)
-print("private directory to clean up:", sandbox.private_dir)
