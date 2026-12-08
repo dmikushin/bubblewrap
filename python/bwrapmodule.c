@@ -3131,6 +3131,7 @@ module_docker_image (PyObject *Py_UNUSED (self),
   int layer_fds[MAX_DOCKER_LAYERS];
   size_t n_layers = 0;
   size_t i;
+  int rc;
   char *error = NULL;
   bwrap_options *opts = NULL;
   PyObject *options_obj = NULL;
@@ -3142,8 +3143,14 @@ module_docker_image (PyObject *Py_UNUSED (self),
                                     &writable_arg))
     return NULL;
 
-  if (bwrap_docker_resolve_layers (image, layer_fds, MAX_DOCKER_LAYERS,
-                                   &n_layers, &error) != 0)
+  /* Both calls fork, exec and wait for docker; none of them touches a
+   * Python object, so the interpreter must not be frozen meanwhile. */
+  Py_BEGIN_ALLOW_THREADS
+  rc = bwrap_docker_resolve_layers (image, layer_fds, MAX_DOCKER_LAYERS,
+                                    &n_layers, &error);
+  Py_END_ALLOW_THREADS
+
+  if (rc != 0)
     return raise_lib_error (error, "the image could not be resolved");
 
   opts = bwrap_options_new ();
@@ -3185,7 +3192,11 @@ module_docker_image (PyObject *Py_UNUSED (self),
   /* The environment of the image, and nothing of the caller's: an image
    * root file system has its own PATH, and a variable of the caller has no
    * business being visible to the code of an image. */
-  if (bwrap_docker_apply_image_env (image, opts, &error) != 0)
+  Py_BEGIN_ALLOW_THREADS
+  rc = bwrap_docker_apply_image_env (image, opts, &error);
+  Py_END_ALLOW_THREADS
+
+  if (rc != 0)
     {
       raise_lib_error (error, "the environment of the image could not be applied");
       goto fail;

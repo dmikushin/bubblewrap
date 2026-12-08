@@ -1107,7 +1107,10 @@ setup_rootfs_layers (void)
       die_with_error ("Can't mount the writable layer");
     }
 
-  if (mkdir ("writable/upper", 0755) != 0 || mkdir ("writable/work", 0755) != 0)
+  /* A directory kept with --docker-writable is reused from one sandbox to
+   * the next, so the two directories may already be there. */
+  if ((mkdir ("writable/upper", 0755) != 0 && errno != EEXIST) ||
+      (mkdir ("writable/work", 0755) != 0 && errno != EEXIST))
     die_with_error ("Creating the writable layer failed");
 
   options = xcalloc (1);

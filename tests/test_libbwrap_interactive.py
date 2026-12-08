@@ -106,6 +106,14 @@ class InteractiveSandboxTest(unittest.TestCase):
         if not hasattr(bwrap, "interactive"):
             raise unittest.SkipTest("the module was built without SSH support")
 
+        # Another test of the suite creates directories of its own in the
+        # shared XDG_RUNTIME_DIR while it runs, and this test watches that
+        # directory; it gets one of its own.
+        cls.saved_runtime_dir = os.environ.get("XDG_RUNTIME_DIR")
+        cls.runtime_dir = tempfile.mkdtemp(prefix="bwrap-pytest-runtime.",
+                                           dir="/var/tmp")
+        os.environ["XDG_RUNTIME_DIR"] = cls.runtime_dir
+
         cls.tmpdir = tempfile.mkdtemp(prefix="bwrap-pytest-ssh.", dir="/var/tmp")
         cls.client_key = os.path.join(cls.tmpdir, "client")
         cls.user = pwd.getpwuid(os.getuid()).pw_name
@@ -127,6 +135,11 @@ class InteractiveSandboxTest(unittest.TestCase):
     def tearDownClass(cls):
         # The directory holds an unencrypted client key; it must not stay.
         shutil.rmtree(cls.tmpdir, ignore_errors=True)
+        shutil.rmtree(cls.runtime_dir, ignore_errors=True)
+        if cls.saved_runtime_dir is None:
+            del os.environ["XDG_RUNTIME_DIR"]
+        else:
+            os.environ["XDG_RUNTIME_DIR"] = cls.saved_runtime_dir
 
     def setUp(self):
         self.sandboxes = []

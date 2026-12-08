@@ -62,6 +62,17 @@ docker_option (const char        *option,
           return -1;
         }
 
+      if (args[0][0] == '-')
+        {
+          /* An image reference or a directory never starts with a dash;
+           * taking the next option as the value would turn a typo into a
+           * request to the daemon. */
+          if (error != NULL)
+            *error = xasprintf ("%s takes an argument", option);
+
+          return -1;
+        }
+
       value = args[0];
       *consumed = 1;
     }

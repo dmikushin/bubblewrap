@@ -66,7 +66,12 @@ if docker run --rm --entrypoint /bin/sh "$IMAGE" -c 'echo probe > /bwrap-commit-
 
     docker run -d --name "$CONTAINER" --entrypoint /bin/sh "$IMAGE" -c 'sleep 60' >/dev/null
     docker exec "$CONTAINER" sh -c 'echo committed > /bwrap-commit-marker'
-    docker commit "$CONTAINER" "$TAG" >/dev/null
+    # A commit that hangs must not hang the suite: bound it, and leave the
+    # container to the cleanup trap.
+    if ! timeout 300 docker commit "$CONTAINER" "$TAG" >/dev/null; then
+        echo "SKIP: docker commit did not finish within 300 s"
+        exit 77
+    fi
 
     expected=$(docker run --rm --entrypoint /bin/sh "$TAG" -c 'cat /bwrap-commit-marker')
     actual=$("$BWRAP" --docker-image "$TAG" -- /bin/sh -c "PATH=$PATH_IN_IMAGE cat /bwrap-commit-marker")
@@ -79,6 +84,22 @@ if docker run --rm --entrypoint /bin/sh "$IMAGE" -c 'echo probe > /bwrap-commit-
     fi
 
     echo "ok - an image made with docker commit boots from its own layers"
+
+    # A writable layer that is kept must be usable by the next sandbox.
+    WDIR=/var/tmp/bwrap-test-writable-$$
+    rm -rf "$WDIR"
+    "$BWRAP" --docker-image "$IMAGE" --docker-writable "$WDIR" -- \
+        /bin/sh -c "PATH=$PATH_IN_IMAGE echo first > /bwrap-writable-marker" >/dev/null 2>&1
+    second=$("$BWRAP" --docker-image "$IMAGE" --docker-writable "$WDIR" -- \
+        /bin/sh -c "PATH=$PATH_IN_IMAGE cat /bwrap-writable-marker" 2>&1 || true)
+    rm -rf "$WDIR"
+    if [ "$second" != "first" ]; then
+        echo "not ok - a kept writable layer cannot be used by a second sandbox"
+        echo "actual: $second"
+        exit 1
+    fi
+
+    echo "ok - a kept writable layer is used by the next sandbox"
 
     # The same reference, moved to another image, must boot the new content.
     docker tag "$IMAGE" "$TAG" >/dev/null 2>&1 || true

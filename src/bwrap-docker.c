@@ -616,47 +616,69 @@ docker_capture (const char *const *argv,
                 char             **output,
                 char             **error)
 {
-  int pipe_fds[2];
+  int out_pipe[2];
+  int err_pipe[2];
+  int exec_pipe[2];
   pid_t child;
   cleanup_free char *buffer = NULL;
+  cleanup_free char *diagnostics = NULL;
   size_t used = 0;
+  size_t diagnostics_used = 0;
   int status = 0;
+  int exec_errno = 0;
+  ssize_t got;
 
-  if (pipe2 (pipe_fds, O_CLOEXEC) != 0)
+  if (pipe2 (out_pipe, O_CLOEXEC) != 0 ||
+      pipe2 (err_pipe, O_CLOEXEC) != 0 ||
+      pipe2 (exec_pipe, O_CLOEXEC) != 0)
     return set_error (error, "pipe2: %s", strerror (errno));
 
   child = fork ();
   if (child == -1)
     {
-      close (pipe_fds[0]);
-      close (pipe_fds[1]);
+      close (out_pipe[0]); close (out_pipe[1]);
+      close (err_pipe[0]); close (err_pipe[1]);
+      close (exec_pipe[0]); close (exec_pipe[1]);
       return set_error (error, "fork: %s", strerror (errno));
     }
 
   if (child == 0)
     {
-      close (pipe_fds[0]);
-      dup2 (pipe_fds[1], STDOUT_FILENO);
-      close (pipe_fds[1]);
+      close (out_pipe[0]);
+      close (err_pipe[0]);
+      close (exec_pipe[0]);
+      dup2 (out_pipe[1], STDOUT_FILENO);
+      dup2 (err_pipe[1], STDERR_FILENO);
+      close (out_pipe[1]);
+      close (err_pipe[1]);
       execvp (argv[0], (char *const *) argv);
-      _exit (127);
+      /* The write end is close-on-exec: if it is still open here, exec
+       * failed and the parent can tell that from the errno we send. */
+      {
+        int saved = errno;
+
+        if (write (exec_pipe[1], &saved, sizeof (saved)) < 0)
+          _exit (127);
+
+        _exit (127);
+      }
     }
 
-  close (pipe_fds[1]);
+  close (out_pipe[1]);
+  close (err_pipe[1]);
+  close (exec_pipe[1]);
+
+  got = read (exec_pipe[0], &exec_errno, sizeof (exec_errno));
+  close (exec_pipe[0]);
 
   for (;;)
     {
       char chunk[4096];
-      ssize_t got = read (pipe_fds[0], chunk, sizeof (chunk));
 
-      if (got == -1)
-        {
-          if (errno == EINTR)
-            continue;
-          break;
-        }
-
-      if (got == 0)
+      got = read (out_pipe[0], chunk, sizeof (chunk));
+      if (got == -1 && errno == EINTR)
+        continue;
+      if (got <= 0)
         break;
 
       buffer = xrealloc (buffer, used + (size_t) got + 1);
@@ -665,16 +687,49 @@ docker_capture (const char *const *argv,
       buffer[used] = '\0';
     }
 
-  close (pipe_fds[0]);
+  close (out_pipe[0]);
+
+  for (;;)
+    {
+      char chunk[4096];
+
+      got = read (err_pipe[0], chunk, sizeof (chunk));
+      if (got == -1 && errno == EINTR)
+        continue;
+      if (got <= 0)
+        break;
+
+      diagnostics = xrealloc (diagnostics, diagnostics_used + (size_t) got + 1);
+      memcpy (diagnostics + diagnostics_used, chunk, (size_t) got);
+      diagnostics_used += (size_t) got;
+      diagnostics[diagnostics_used] = '\0';
+    }
+
+  close (err_pipe[0]);
 
   while (waitpid (child, &status, 0) == -1 && errno == EINTR)
     ;
 
-  if (WIFEXITED (status) && WEXITSTATUS (status) == 127)
-    return set_error (error, "docker was not found in PATH");
+  if (exec_errno != 0)
+    return set_error (error, "%s could not be started: %s", argv[0],
+                      strerror (exec_errno));
 
   if (!WIFEXITED (status) || WEXITSTATUS (status) != 0)
-    return set_error (error, "docker %s failed", argv[3]);
+    {
+      /* What docker itself said belongs in the message: the caller of this
+       * library has no other way to see it. */
+      while (diagnostics_used > 0 &&
+             (diagnostics[diagnostics_used - 1] == '\n' ||
+              diagnostics[diagnostics_used - 1] == '\r'))
+        diagnostics[--diagnostics_used] = '\0';
+
+      if (diagnostics != NULL && diagnostics[0] != '\0')
+        return set_error (error, "docker %s %s failed: %s", argv[3], argv[4],
+                          diagnostics);
+
+      return set_error (error, "docker %s %s failed with status %d", argv[3],
+                        argv[4], WEXITSTATUS (status));
+    }
 
   *output = buffer;
   buffer = NULL;
@@ -904,6 +959,7 @@ bwrap_docker_resolve_layers (const char *reference,
   cleanup_free char *mount_broker = NULL;
   const char *broker = broker_path ();
   const char *snapshotter = getenv ("BWRAP_DOCKER_SNAPSHOTTER");
+  const char *daemon_socket = NULL;
   struct sockaddr_un address;
   int listen_fd = -1;
   pid_t child = -1;
@@ -937,14 +993,21 @@ bwrap_docker_resolve_layers (const char *reference,
   if (check_docker (reference, error) != 0)
     return -1;
 
-  {
-    const char *daemon_socket = NULL;
+  if (docker_socket_path (&daemon_socket, error) != 0)
+    return -1;
 
-    if (docker_socket_path (&daemon_socket, error) != 0)
-      return -1;
+  host_argument = strconcat ("unix://", daemon_socket);
 
-    host_argument = strconcat ("unix://", daemon_socket);
-  }
+  /* The layers are read from the containerd store of this machine. Another
+   * daemon - a rootless one, say - keeps its snapshots elsewhere, and
+   * reading the system store for it would either fail or, worse, compose
+   * layers of a different image. */
+  if (snapshotter == NULL && strcmp (daemon_socket, "/var/run/docker.sock") != 0)
+    return set_error (error,
+                      "the daemon socket is %s and not the default /var/run/docker.sock, "
+                      "so its snapshots are not the ones this build reads; "
+                      "set BWRAP_DOCKER_SNAPSHOTTER to the snapshot directory of that daemon",
+                      daemon_socket);
 
   if (image_diff_ids (reference, &diff_ids, &n_diff_ids, error) != 0)
     return -1;
