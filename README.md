@@ -97,6 +97,35 @@ cmake --build _builddir
 sudo cmake --install _builddir
 ```
 
+Booting from a Docker image
+---------------------------
+
+A sandbox can use the layers of a locally pulled Docker image as its root
+file system, exactly as they are stored - nothing is extracted, converted or
+copied:
+
+```
+docker pull ubuntu:24.04
+bwrap --docker-image ubuntu:24.04 -- /bin/sh -c 'cat /etc/os-release'
+```
+
+The image has to be present locally; if it is not, bwrap says so instead of
+trying to fetch it. The layers are read through the Docker daemon, which the
+user running bwrap must already be able to use (the `docker` group), so
+bwrap itself stays unprivileged.
+
+By default the writable layer lives on a tmpfs and disappears with the
+sandbox. `--docker-writable DIR` keeps it in a directory of the host instead:
+
+```
+bwrap --docker-image ubuntu:24.04 --docker-writable /var/tmp/mybox -- /bin/sh
+```
+
+Everything else works as usual: binds, `--tmpfs`, `--proc`, `--dev` and the
+rest are applied on top of the image. Inside an unprivileged sandbox the
+files of the image belong to root and appear as the overflow user, so
+setuid binaries of the image do not work.
+
 Usage
 -----
 

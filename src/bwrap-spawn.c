@@ -37,7 +37,7 @@
  * bwrap_spawn() forks a process whose only purpose is to run the engine,
  * and hands that process back to the caller as an ordinary child. */
 
-#define MAX_KEEP_FDS 64
+#define MAX_KEEP_FDS 256
 
 typedef struct
 {
@@ -103,7 +103,18 @@ bwrap_spawn (bwrap_options *opts,
              pid_t         *pid,
              char         **error)
 {
+  return bwrap_spawn_with_liveness (opts, -1, pid, error);
+}
+
+int
+bwrap_spawn_with_liveness (bwrap_options *opts,
+                           int            liveness_fd,
+                           pid_t         *pid,
+                           char         **error)
+{
   pid_t child;
+
+  opts->liveness_fd = liveness_fd;
 
   child = fork ();
 

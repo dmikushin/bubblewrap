@@ -300,10 +300,11 @@ monitor_child (int event_fd, pid_t child_pid, int setup_finished_fd)
   ssize_t s;
   int signal_fd;
   sigset_t mask;
-  struct pollfd fds[2];
+  struct pollfd fds[3];
   int num_fds;
+  int liveness_index = -1;
   struct signalfd_siginfo fdsi;
-  int dont_close[] = {-1, -1, -1, -1};
+  int dont_close[] = {-1, -1, -1, -1, -1};
   unsigned int j = 0;
   int exitc;
   pid_t died_pid;
@@ -317,6 +318,8 @@ monitor_child (int event_fd, pid_t child_pid, int setup_finished_fd)
     dont_close[j++] = opts->opt_json_status_fd;
   if (setup_finished_fd != -1)
     dont_close[j++] = setup_finished_fd;
+  if (opts->liveness_fd != -1)
+    dont_close[j++] = opts->liveness_fd;
   assert (j < sizeof(dont_close)/sizeof(*dont_close));
   fdwalk (proc_fd, close_extra_fds, dont_close);
 
@@ -336,10 +339,22 @@ monitor_child (int event_fd, pid_t child_pid, int setup_finished_fd)
       fds[1].events = POLLIN;
       num_fds++;
     }
+  if (opts->liveness_fd != -1)
+    {
+      /* The descriptor of the process that started this sandbox: readable
+       * or hung up once that process is gone. */
+      liveness_index = num_fds;
+      fds[num_fds].fd = opts->liveness_fd;
+      fds[num_fds].events = POLLIN;
+      num_fds++;
+    }
 
   while (1)
     {
-      fds[0].revents = fds[1].revents = 0;
+      int i;
+
+      for (i = 0; i < num_fds; i++)
+        fds[i].revents = 0;
       res = poll (fds, num_fds, -1);
       if (res == -1 && errno != EINTR)
         die_with_error ("poll");
@@ -358,6 +373,16 @@ monitor_child (int event_fd, pid_t child_pid, int setup_finished_fd)
               report_child_exit_status (exitc, setup_finished_fd);
               return exitc;
             }
+        }
+
+      /* The process that started this sandbox is gone: take the sandbox
+       * down with it. The sandbox has PR_SET_PDEATHSIG relative to this
+       * monitor, so it dies as soon as we exit; killing it here makes that
+       * independent of the order of the two events. */
+      if (liveness_index != -1 && fds[liveness_index].revents != 0)
+        {
+          kill (child_pid, SIGKILL);
+          return 128 + SIGKILL;
         }
 
       /* We need to read the signal_fd, or it will keep polling as read,
@@ -975,6 +1000,81 @@ privileged_op (int         privileged_op_socket,
  * some privileged operations (also in the child namespace) via the
  * privileged_op_socket.
  */
+
+/* Attaches the layer descriptors and mounts the overlay file system that
+ * becomes the root of the sandbox.
+ *
+ * The layers are attached next to /newroot, not inside it: an overlay
+ * lowerdir must stay reachable, and everything under /newroot would be
+ * shadowed by the overlay itself. They disappear together with the base
+ * tmpfs when the sandbox pivots into /newroot. */
+static void
+setup_rootfs_layers (void)
+{
+  cleanup_free char *options = NULL;
+  size_t used = 0;
+  size_t i;
+
+  if (mkdir ("layers", 0755) != 0)
+    die_with_error ("Creating the layers directory failed");
+
+  for (i = 0; i < opts->n_layers; i++)
+    {
+      char path[64];
+
+      snprintf (path, sizeof (path), "layers/%zu", i);
+      if (mkdir (path, 0755) != 0)
+        die_with_error ("Creating %s failed", path);
+
+      if (move_mount (opts->layer_fds[i], "", AT_FDCWD, path,
+                      MOVE_MOUNT_F_EMPTY_PATH) != 0)
+        die_with_error ("Can't attach layer %zu", i);
+
+      close (opts->layer_fds[i]);
+      opts->layer_fds[i] = -1;
+    }
+
+  if (mkdir ("writable", 0755) != 0)
+    die_with_error ("Creating the writable directory failed");
+
+  if (opts->writable_dir != NULL)
+    {
+      cleanup_free char *source = get_oldroot_path (opts->writable_dir);
+
+      if (mount (source, "writable", NULL,
+                 MS_SILENT | MS_MGC_VAL | MS_BIND | MS_REC, NULL) != 0)
+        die_with_error ("Can't bind the writable directory %s", opts->writable_dir);
+    }
+  else if (mount ("tmpfs", "writable", "tmpfs", MS_NODEV | MS_NOSUID, NULL) != 0)
+    {
+      die_with_error ("Can't mount the writable layer");
+    }
+
+  if (mkdir ("writable/upper", 0755) != 0 || mkdir ("writable/work", 0755) != 0)
+    die_with_error ("Creating the writable layer failed");
+
+  options = xcalloc (1);
+  for (i = 0; i < opts->n_layers; i++)
+    {
+      size_t need = used + 128;
+
+      options = xrealloc (options, need);
+      used += (size_t) snprintf (options + used, need - used, "%slayers/%zu",
+                                 i > 0 ? ":" : "lowerdir=", i);
+    }
+
+  {
+    size_t need = used + 128;
+
+    options = xrealloc (options, need);
+    used += (size_t) snprintf (options + used, need - used,
+                               ",upperdir=writable/upper,workdir=writable/work");
+  }
+
+  if (mount ("overlay", "newroot", "overlay", MS_SILENT, options) != 0)
+    die_with_error ("Can't mount the layer file system on /newroot");
+}
+
 static void
 setup_newroot (bool unshare_pid,
                int  privileged_op_socket)
@@ -1530,6 +1630,12 @@ bwrap_engine_run (bwrap_options *options)
   /* Get the (optional) privileges we need */
   acquire_privs ();
 
+  /* The privilege separation protocol hands mount operations to a
+   * privileged helper; a root file system built from layers cannot be
+   * expressed in it, and a setuid bwrap must not build one. */
+  if (opts->n_layers > 0 && is_privileged)
+    die ("A root file system built from layers is not supported when bwrap is privileged");
+
   /* Never gain any more privs during exec */
   if (prctl (PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) < 0)
     die_with_error ("prctl(PR_SET_NO_NEW_PRIVS) failed");
@@ -1804,8 +1910,13 @@ bwrap_engine_run (bwrap_options *options)
       /* We don't need any privileges in the launcher, drop them immediately. */
       drop_privs (FALSE, FALSE);
 
-      /* Optionally bind our lifecycle to that of the parent */
-      handle_die_with_parent ();
+      /* Optionally bind our lifecycle to that of the parent. When the
+       * library started us with a liveness descriptor, the caller is
+       * watched through that descriptor instead: PR_SET_PDEATHSIG fires
+       * when the parent *thread* exits, which would take the sandbox down
+       * whenever a thread that spawned it finished. */
+      if (opts->liveness_fd == -1)
+        handle_die_with_parent ();
 
       if (opts->opt_info_fd != -1)
         {
@@ -1837,6 +1948,14 @@ bwrap_engine_run (bwrap_options *options)
       close (child_wait_fd);
 
       return monitor_child (event_fd, pid, setup_finished_pipe[0]);
+    }
+
+  /* The descriptor that tells the supervisor whether the process that
+   * started it is still alive belongs to the supervisor only. */
+  if (opts->liveness_fd != -1)
+    {
+      close (opts->liveness_fd);
+      opts->liveness_fd = -1;
     }
 
   if (opts->opt_pidns_fd > 0)
@@ -1974,6 +2093,9 @@ bwrap_engine_run (bwrap_options *options)
 
   if (chdir ("/") != 0)
     die_with_error ("chdir / (base path)");
+
+  if (opts->n_layers > 0)
+    setup_rootfs_layers ();
 
   if (is_privileged)
     {

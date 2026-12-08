@@ -13,9 +13,11 @@ key exists only inside the sandbox."""
 
 import os
 import pwd
+import shlex
 import shutil
 import socket
 import subprocess
+import threading
 import tempfile
 import time
 import unittest
@@ -36,6 +38,55 @@ def port_is_free(port):
         return False
     finally:
         probe.close()
+
+
+def processes_with_tag(tag):
+    """Every process whose command line contains tag."""
+    found = []
+    for entry in os.listdir("/proc"):
+        if not entry.isdigit():
+            continue
+        try:
+            with open("/proc/%s/cmdline" % entry, "rb") as cmdline:
+                if tag.encode() in cmdline.read():
+                    found.append(int(entry))
+        except OSError:
+            continue
+    return found
+
+
+class FakeListener:
+    """Something else that holds a port: it accepts connections and either
+    says nothing or pretends to be an SSH server."""
+
+    def __init__(self, banner=None, port=0):
+        self.banner = banner
+        self.socket = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        self.socket.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        self.socket.bind(("127.0.0.1", port))
+        self.socket.listen(4)
+        self.port = self.socket.getsockname()[1]
+        self.stop = False
+        self.thread = threading.Thread(target=self._serve, daemon=True)
+        self.thread.start()
+
+    def _serve(self):
+        while not self.stop:
+            try:
+                connection, _ = self.socket.accept()
+            except OSError:
+                return
+            with connection:
+                if self.banner is not None:
+                    try:
+                        connection.sendall(self.banner)
+                        time.sleep(0.5)
+                    except OSError:
+                        pass
+
+    def close(self):
+        self.stop = True
+        self.socket.close()
 
 
 def private_key_directories():
@@ -72,6 +123,11 @@ class InteractiveSandboxTest(unittest.TestCase):
             cls.public_key = ("ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAI"
                               + "A" * 43 + " bwrap-test")
 
+    @classmethod
+    def tearDownClass(cls):
+        # The directory holds an unencrypted client key; it must not stay.
+        shutil.rmtree(cls.tmpdir, ignore_errors=True)
+
     def setUp(self):
         self.sandboxes = []
 
@@ -80,8 +136,8 @@ class InteractiveSandboxTest(unittest.TestCase):
             sandbox.terminate()
             sandbox.wait(timeout=10)
 
-    def start(self, workspace):
-        sandbox = bwrap.interactive(self.public_key, workspace)
+    def start(self, workspace, port=None):
+        sandbox = bwrap.interactive(self.public_key, workspace, port=port)
         self.sandboxes.append(sandbox)
         return sandbox
 
@@ -155,18 +211,86 @@ class InteractiveSandboxTest(unittest.TestCase):
         self.assertTrue(sandbox.wait_ready(timeout=30.0))
         port = sandbox.port
 
+        tag = "bwrap-pytest-interactive-stop-%d-%d" % (os.getpid(), port)
+        if SSH is not None and SSH_KEYGEN is not None:
+            # A daemon inside the sandbox: a process that leaves the process
+            # tree must not outlive terminate() either.
+            result = self.ssh(
+                sandbox,
+                'setsid nohup /bin/sh -c "while :; do sleep 5; done" %s '
+                '>/dev/null 2>&1 &' % tag)
+            self.assertEqual(result.returncode, 0, result.stdout)
+            deadline = time.monotonic() + 10.0
+            while not processes_with_tag(tag) and time.monotonic() < deadline:
+                time.sleep(0.05)
+            self.assertTrue(processes_with_tag(tag),
+                            "the daemon must be running before terminate()")
+
         sandbox.terminate()
         self.assertIsNotNone(sandbox.wait(timeout=10))
 
         # The supervisor is gone once wait() returns; the processes inside
-        # the sandbox may still be on their way out, so give the port a
-        # bounded moment to come back.
+        # the sandbox may still be on their way out, so give them a bounded
+        # moment.
         deadline = time.monotonic() + 5.0
-        while not port_is_free(port) and time.monotonic() < deadline:
+        while (not port_is_free(port) or processes_with_tag(tag)) \
+                and time.monotonic() < deadline:
             time.sleep(0.05)
 
         self.assertTrue(port_is_free(port),
                         "terminate() must leave the port free")
+        self.assertEqual(processes_with_tag(tag), [],
+                         "no process of the sandbox may outlive terminate()")
+
+    def test_interactive_fails_when_a_silent_listener_holds_the_port(self):
+        """The SSH server cannot bind a port that is taken, and interactive()
+        must say so instead of handing back a sandbox that is already dead."""
+        listener = FakeListener()
+        try:
+            with self.assertRaises(OSError) as raised:
+                bwrap.interactive(self.public_key,
+                                  os.path.join(self.tmpdir, "work-silent"),
+                                  port=listener.port)
+            self.assertIn(str(listener.port), str(raised.exception))
+        finally:
+            listener.close()
+
+    def test_interactive_fails_when_a_fake_ssh_server_holds_the_port(self):
+        """A banner is not enough either: it is not our sandbox that sent
+        it, and ours could not have started at all."""
+        listener = FakeListener(banner=b"SSH-2.0-fake\r\n")
+        try:
+            with self.assertRaises(OSError):
+                bwrap.interactive(self.public_key,
+                                  os.path.join(self.tmpdir, "work-fake"),
+                                  port=listener.port)
+        finally:
+            listener.close()
+
+    def test_wait_ready_ignores_a_banner_once_the_sandbox_is_gone(self):
+        """A banner on the port means nothing when the sandbox is dead."""
+        if SSH is None or SSH_KEYGEN is None:
+            self.skipTest("ssh and ssh-keygen are needed for a real session")
+
+        sandbox = self.start(os.path.join(self.tmpdir, "work-banner"))
+        self.assertTrue(sandbox.wait_ready(timeout=30.0))
+        port = sandbox.port
+
+        sandbox.kill()
+        sandbox.wait(timeout=10)
+
+        # The port of the sandbox is only free once its processes are gone.
+        deadline = time.monotonic() + 10.0
+        while not port_is_free(port) and time.monotonic() < deadline:
+            time.sleep(0.05)
+        self.assertTrue(port_is_free(port), "the sandbox must free its port")
+
+        listener = FakeListener(banner=b"SSH-2.0-fake\r\n", port=port)
+        try:
+            self.assertFalse(sandbox.wait_ready(timeout=3.0),
+                             "a foreign banner must not count as the sandbox")
+        finally:
+            listener.close()
 
     def test_every_sandbox_gets_its_own_host_key(self):
         first = self.start(os.path.join(self.tmpdir, "work-key1"))
@@ -177,6 +301,33 @@ class InteractiveSandboxTest(unittest.TestCase):
 
         self.assertNotEqual(first.host_public_key, second.host_public_key,
                             "the host key must not be reused between sandboxes")
+
+    def test_a_client_key_is_generated_when_none_is_given(self):
+        """interactive() without a public key authorizes a throw-away key of
+        its own and hands back a command line that uses it."""
+        if SSH_KEYGEN is None:
+            self.skipTest("ssh-keygen is needed to generate a client key")
+
+        workspace = os.path.join(self.tmpdir, "work-autokey")
+        sandbox = bwrap.interactive(None, workspace)
+        self.sandboxes.append(sandbox)
+        self.assertTrue(sandbox.wait_ready(timeout=30.0))
+
+        self.assertTrue(os.path.exists(sandbox.client_key),
+                        "the generated private key must exist")
+        self.assertTrue(sandbox.client_key.startswith(workspace),
+                        "the key belongs to the workspace of the caller")
+        self.assertIn("StrictHostKeyChecking=yes", sandbox.connect_command)
+
+        if SSH is None:
+            self.skipTest("no ssh client to connect with")
+
+        result = subprocess.run(
+            shlex.split(sandbox.connect_command) + ["echo AUTO_KEY_OK"],
+            stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+            universal_newlines=True, timeout=60)
+        self.assertEqual(result.returncode, 0, result.stdout)
+        self.assertIn("AUTO_KEY_OK", result.stdout)
 
     def test_workspace_is_required(self):
         with self.assertRaises(TypeError):

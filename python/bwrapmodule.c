@@ -25,6 +25,7 @@
 #include <Python.h>
 
 #include <errno.h>
+#include <dirent.h>
 #include <fcntl.h>
 #include <limits.h>
 #include <poll.h>
@@ -38,12 +39,43 @@
 #include <sys/syscall.h>
 #include <sys/types.h>
 #include <sys/wait.h>
+
+/* The descriptor that tells every supervisor whether this process is still
+ * alive. It is created once and never closed: the write end belongs to the
+ * process, the read end is handed to each supervisor, which tears its
+ * sandbox down when it sees EOF. That is what makes a sandbox die with the
+ * process rather than with the thread that happened to start it -
+ * PR_SET_PDEATHSIG fires when the parent thread exits. The write end is
+ * close-on-exec, so a program started from here does not keep our sandboxes
+ * alive. */
+static int liveness_read_fd = -1;
+static int liveness_write_fd = -1;
+
+static int
+module_liveness_fd (void)
+{
+  if (liveness_read_fd == -1)
+    {
+      int fds[2];
+
+      if (pipe2 (fds, O_CLOEXEC) != 0)
+        return -1;
+
+      liveness_read_fd = fds[0];
+      liveness_write_fd = fds[1];
+    }
+
+  return liveness_read_fd;
+}
+
 #include <netinet/in.h>
 #include <arpa/inet.h>
 #include <time.h>
 #include <unistd.h>
 
 #include "bwrap.h"
+#include "bwrap-docker.h"
+#include "utils.h"
 
 /* ------------------------------------------------------------------ */
 /* helpers                                                             */
@@ -687,13 +719,84 @@ typedef struct
   int      reaped;
   int      status;
   PyObject *options; /* keeps the bwrap_options alive for the sandbox */
+  /* A descriptor for the supervisor, so that a signal can never reach an
+   * unrelated process that happens to own the pid by now. -1 when the
+   * kernel has no pidfd support. */
+  int      pidfd;
+  /* Serialises reaping: two threads waiting for the same sandbox must not
+   * both call waitpid(), and the second one must see the status the first
+   * one collected. */
+  PyThread_type_lock lock;
   /* Interactive sandboxes only; port is -1 otherwise. */
   int      port;
   char    *host_public_key; /* owned */
   char    *workspace;       /* owned */
+  /* Set when interactive() generated a client key of its own: the private
+   * key to connect with, and a ready-made ssh command line. */
+  char    *client_key;      /* owned */
+  char    *connect_command; /* owned */
 } SandboxObject;
 
 static PyTypeObject SandboxType;
+
+static void
+sandbox_lock (SandboxObject *self)
+{
+  if (self->lock == NULL)
+    return;
+
+  /* The GIL has to go while the lock is waited for: the thread that holds
+   * it needs the GIL back to finish reaping. */
+  Py_BEGIN_ALLOW_THREADS
+  PyThread_acquire_lock (self->lock, 1);
+  Py_END_ALLOW_THREADS
+}
+
+static void
+sandbox_unlock (SandboxObject *self)
+{
+  if (self->lock != NULL)
+    PyThread_release_lock (self->lock);
+}
+
+/* Sends a signal to the supervisor. With a pidfd the signal cannot reach a
+ * process that reused the pid; without one this is a plain kill(). A
+ * supervisor that is already gone is not an error. */
+static void
+sandbox_signal (pid_t pid,
+                int   pidfd,
+                int   sig)
+{
+  if (pidfd >= 0)
+    {
+      if (syscall (SYS_pidfd_send_signal, pidfd, sig, NULL, 0) == 0)
+        return;
+      if (errno == ESRCH)
+        return;
+    }
+
+  if (kill (pid, sig) != 0 && errno != ESRCH)
+    {
+      /* Nothing useful can be done about it here: the caller only asked
+       * for a best-effort signal. */
+    }
+}
+
+/* Marks the sandbox as reaped with a status nobody knows: something else
+ * in the process (os.waitpid(-1), a SIGCHLD handler) collected it. */
+static void
+sandbox_mark_reaped_unknown (SandboxObject *self)
+{
+  /* Two threads may wait for the same sandbox: one collects the real exit
+   * status, the other then gets ECHILD. The one that got ECHILD must not
+   * overwrite what the other one found. */
+  if (self->reaped)
+    return;
+
+  self->reaped = 1;
+  self->status = -1;
+}
+
 
 static int
 sandbox_try_reap (SandboxObject *self,
@@ -702,19 +805,35 @@ sandbox_try_reap (SandboxObject *self,
   pid_t rc;
   int status = 0;
 
+  sandbox_lock (self);
+
   if (self->reaped)
-    return 1;
+    {
+      sandbox_unlock (self);
+      return 1;
+    }
 
   Py_BEGIN_ALLOW_THREADS
   rc = waitpid (self->pid, &status, WNOHANG);
   Py_END_ALLOW_THREADS
 
   if (rc == 0)
-    return 0;
+    {
+      sandbox_unlock (self);
+      return 0;
+    }
 
   if (rc < 0)
     {
+      if (errno == ECHILD)
+        {
+          sandbox_mark_reaped_unknown (self);
+          sandbox_unlock (self);
+          return 1;
+        }
+
       PyErr_SetFromErrno (PyExc_OSError);
+      sandbox_unlock (self);
       return -1;
     }
 
@@ -722,7 +841,119 @@ sandbox_try_reap (SandboxObject *self,
   self->status = decode_status (status);
   if (raw_status != NULL)
     *raw_status = status;
+
+  sandbox_unlock (self);
   return 1;
+}
+
+/* Opens a descriptor for the supervisor, or -1 when the kernel does not
+ * support pidfd_open. */
+static int
+sandbox_open_pidfd (pid_t pid)
+{
+  int pidfd = (int) syscall (SYS_pidfd_open, pid, 0);
+
+  return pidfd < 0 ? -1 : pidfd;
+}
+
+/* Blocks until the supervisor is gone. Returns 1 when the sandbox is
+ * reaped, -1 on error. */
+static int
+sandbox_reap_blocking (SandboxObject *self)
+{
+  int status = 0;
+  pid_t rc;
+
+  sandbox_lock (self);
+
+  if (self->reaped)
+    {
+      sandbox_unlock (self);
+      return 1;
+    }
+
+  Py_BEGIN_ALLOW_THREADS
+  do
+    rc = waitpid (self->pid, &status, 0);
+  while (rc < 0 && errno == EINTR);
+  Py_END_ALLOW_THREADS
+
+  if (rc < 0)
+    {
+      if (errno == ECHILD)
+        {
+          sandbox_mark_reaped_unknown (self);
+          sandbox_unlock (self);
+          return 1;
+        }
+
+      PyErr_SetFromErrno (PyExc_OSError);
+      sandbox_unlock (self);
+      return -1;
+    }
+
+  self->reaped = 1;
+  self->status = decode_status (status);
+
+  sandbox_unlock (self);
+  return 1;
+}
+
+/* Takes the sandbox down and reaps it: used when the Sandbox object goes
+ * away, so that no sandbox is left running that nothing can reach. */
+static void
+sandbox_take_down (SandboxObject *self)
+{
+  struct timespec pause = { 0, 10000000 }; /* 10 ms */
+  int status = 0;
+  pid_t rc;
+  int i;
+
+  sandbox_lock (self);
+
+  if (self->reaped)
+    {
+      sandbox_unlock (self);
+      return;
+    }
+
+  rc = waitpid (self->pid, &status, WNOHANG);
+
+  if (rc == 0)
+    {
+      /* The signal goes through the pidfd where there is one, so it cannot
+       * reach a process that reused the pid. */
+      sandbox_signal (self->pid, self->pidfd, SIGKILL);
+
+      /* A destructor must not block the interpreter: poll for a bounded
+       * two seconds instead of waiting forever. */
+      for (i = 0; i < 200 && rc == 0; i++)
+        {
+          nanosleep (&pause, NULL);
+          rc = waitpid (self->pid, &status, WNOHANG);
+        }
+    }
+  else if (rc < 0 && errno == ECHILD)
+    {
+      /* Not our child any more, so it cannot be reaped - but it can still
+       * be killed through the pidfd. */
+      if (self->pidfd >= 0)
+        sandbox_signal (self->pid, self->pidfd, SIGKILL);
+    }
+
+  if (rc > 0)
+    {
+      self->reaped = 1;
+      self->status = decode_status (status);
+    }
+  else if (rc < 0)
+    {
+      sandbox_mark_reaped_unknown (self);
+    }
+  /* rc == 0 after the bounded wait: the supervisor is still on its way out
+   * and will be collected by the operating system. */
+
+  sandbox_unlock (self);
 }
 
 static PyObject *
@@ -752,17 +983,15 @@ static int
 sandbox_wait_timeout (SandboxObject *self,
                       double         timeout)
 {
-  int pidfd;
   int status = 0;
   int rc;
 
-  pidfd = (int) syscall (SYS_pidfd_open, self->pid, 0);
-  if (pidfd >= 0)
+  if (self->pidfd >= 0)
     {
       struct pollfd pfd;
       int timeout_ms;
 
-      pfd.fd = pidfd;
+      pfd.fd = self->pidfd;
       pfd.events = POLLIN;
       pfd.revents = 0;
 
@@ -775,8 +1004,6 @@ sandbox_wait_timeout (SandboxObject *self,
       rc = poll (&pfd, 1, timeout_ms);
       Py_END_ALLOW_THREADS
 
-      close (pidfd);
-
       if (rc == 0)
         return 0;
 
@@ -786,19 +1013,7 @@ sandbox_wait_timeout (SandboxObject *self,
           return -1;
         }
 
-      Py_BEGIN_ALLOW_THREADS
-      rc = bwrap_wait (self->pid, &status);
-      Py_END_ALLOW_THREADS
-
-      if (rc != 0)
-        {
-          PyErr_SetString (PyExc_OSError, "the sandbox could not be waited for");
-          return -1;
-        }
-
-      self->reaped = 1;
-      self->status = status;
-      return 1;
+      return sandbox_reap_blocking (self);
     }
 
   /* No pidfd support: check periodically instead of spinning. */
@@ -830,7 +1045,6 @@ Sandbox_wait (SandboxObject *self,
 {
   static char *keywords[] = { "timeout", NULL };
   PyObject *timeout_obj = Py_None;
-  int status = 0;
   int rc;
 
   if (!PyArg_ParseTupleAndKeywords (args, kwargs, "|O", keywords, &timeout_obj))
@@ -841,18 +1055,10 @@ Sandbox_wait (SandboxObject *self,
 
   if (timeout_obj == Py_None)
     {
-      Py_BEGIN_ALLOW_THREADS
-      rc = bwrap_wait (self->pid, &status);
-      Py_END_ALLOW_THREADS
+      rc = sandbox_reap_blocking (self);
+      if (rc < 0)
+        return NULL;
 
-      if (rc != 0)
-        {
-          PyErr_SetString (PyExc_OSError, "the sandbox could not be waited for");
-          return NULL;
-        }
-
-      self->reaped = 1;
-      self->status = status;
       return PyLong_FromLong (self->status);
     }
 
@@ -890,7 +1096,7 @@ Sandbox_terminate (SandboxObject *self,
                    PyObject      *Py_UNUSED (ignored))
 {
   if (!self->reaped)
-    kill (self->pid, SIGTERM);
+    sandbox_signal (self->pid, self->pidfd, SIGTERM);
 
   Py_RETURN_NONE;
 }
@@ -900,7 +1106,7 @@ Sandbox_kill (SandboxObject *self,
               PyObject      *Py_UNUSED (ignored))
 {
   if (!self->reaped)
-    kill (self->pid, SIGKILL);
+    sandbox_signal (self->pid, self->pidfd, SIGKILL);
 
   Py_RETURN_NONE;
 }
@@ -914,6 +1120,227 @@ Sandbox_kill (SandboxObject *self,
 /* One connection attempt to 127.0.0.1:port, giving up after attempt_ms.
  * Returns 1 when the server accepted the connection, 0 when nothing is
  * listening yet, -1 on an unexpected error. */
+/* The inode of the listening TCP socket on 127.0.0.1:port, or 0. */
+static int
+listening_socket_inode (int            port,
+                        unsigned long *inode)
+{
+  FILE *tcp = fopen ("/proc/net/tcp", "r");
+  char line[512];
+  int found = 0;
+
+  if (tcp == NULL)
+    return 0;
+
+  /* Skip the header. */
+  if (fgets (line, sizeof (line), tcp) == NULL)
+    {
+      fclose (tcp);
+      return 0;
+    }
+
+  while (!found && fgets (line, sizeof (line), tcp) != NULL)
+    {
+      char local[64];
+      char state[8];
+      unsigned long entry_inode = 0;
+      unsigned long entry_port = 0;
+      char *colon;
+
+      /* The columns are: sl, local_address, rem_address, st, tx:rx,
+       * tr:tm, retrnsmt, uid, timeout, inode. Several of them contain
+       * colons, so the line is split by whitespace rather than scanned
+       * field by field. */
+      if (sscanf (line, "%*s %63s %*s %7s %*s %*s %*s %*s %*s %lu",
+                  local, state, &entry_inode) != 3)
+        continue;
+
+      if (strcmp (state, "0A") != 0) /* TCP_LISTEN */
+        continue;
+
+      colon = strchr (local, ':');
+      if (colon == NULL)
+        continue;
+
+      entry_port = strtoul (colon + 1, NULL, 16);
+      if ((int) entry_port != port)
+        continue;
+
+      *inode = entry_inode;
+      found = 1;
+    }
+
+  fclose (tcp);
+  return found;
+}
+
+/* Whether pid is ancestor's child, grandchild and so on. */
+static int
+is_descendant_of (pid_t pid,
+                  pid_t ancestor)
+{
+  int depth;
+
+  for (depth = 0; depth < 64; depth++)
+    {
+      char path[64];
+      char stat_line[512];
+      FILE *stat_file;
+      char *after_comm;
+      long ppid;
+
+      if (pid <= 1)
+        return 0;
+
+      snprintf (path, sizeof (path), "/proc/%d/stat", (int) pid);
+      stat_file = fopen (path, "r");
+      if (stat_file == NULL)
+        return 0;
+
+      if (fgets (stat_line, sizeof (stat_line), stat_file) == NULL)
+        {
+          fclose (stat_file);
+          return 0;
+        }
+      fclose (stat_file);
+
+      /* The command line may contain spaces and parentheses; the fields
+       * after it start after the last ')'. */
+      after_comm = strrchr (stat_line, ')');
+      if (after_comm == NULL)
+        return 0;
+
+      if (sscanf (after_comm + 1, " %*c %ld", &ppid) != 1)
+        return 0;
+
+      if ((pid_t) ppid == ancestor)
+        return 1;
+
+      pid = (pid_t) ppid;
+    }
+
+  return 0;
+}
+
+/* Whether the process listening on a loopback port belongs to the sandbox
+ * whose supervisor is supervisor_pid. A banner proves that something speaks
+ * SSH on that port; this proves that it is our sandbox and not a stranger
+ * that happened to take the port first. */
+static int
+port_is_served_by_sandbox (int   port,
+                           pid_t supervisor_pid)
+{
+  unsigned long inode = 0;
+  DIR *proc;
+  struct dirent *entry;
+  int served = 0;
+
+  if (!listening_socket_inode (port, &inode))
+    return 0;
+
+  proc = opendir ("/proc");
+  if (proc == NULL)
+    return 0;
+
+  while (!served && (entry = readdir (proc)) != NULL)
+    {
+      char fd_dir[64];
+      DIR *fds;
+      struct dirent *fd_entry;
+
+      if (entry->d_name[0] < '1' || entry->d_name[0] > '9')
+        continue;
+
+      snprintf (fd_dir, sizeof (fd_dir), "/proc/%s/fd", entry->d_name);
+      fds = opendir (fd_dir);
+      if (fds == NULL)
+        continue;
+
+      while (!served && (fd_entry = readdir (fds)) != NULL)
+        {
+          char link_path[128];
+          char target[64];
+          ssize_t len;
+
+          if (fd_entry->d_name[0] == '.')
+            continue;
+
+          snprintf (link_path, sizeof (link_path), "%s/%s", fd_dir, fd_entry->d_name);
+          len = readlink (link_path, target, sizeof (target) - 1);
+          if (len <= 0)
+            continue;
+          target[len] = '\0';
+
+          if (strncmp (target, "socket:[", 8) == 0 &&
+              strtoul (target + 8, NULL, 10) == inode)
+            served = is_descendant_of ((pid_t) strtol (entry->d_name, NULL, 10),
+                                       supervisor_pid);
+        }
+
+      closedir (fds);
+    }
+
+  closedir (proc);
+  return served;
+}
+
+/* A connection alone proves nothing: anything may listen on that port.
+ * The server of an interactive sandbox announces itself with an SSH banner,
+ * so wait for it and accept only a connection that sends one. Returns 1
+ * when the banner arrived, 0 when it did not yet (the caller retries), -1
+ * on an unexpected error. Takes ownership of fd. */
+static int
+read_ssh_banner (int fd,
+                 int attempt_ms)
+{
+  static const char prefix[] = "SSH-2.0-";
+  const size_t prefix_len = sizeof (prefix) - 1;
+  struct pollfd pfd;
+  char banner[16];
+  ssize_t n;
+  int rc;
+
+  pfd.fd = fd;
+  pfd.events = POLLIN;
+  pfd.revents = 0;
+
+  Py_BEGIN_ALLOW_THREADS
+  rc = poll (&pfd, 1, attempt_ms);
+  Py_END_ALLOW_THREADS
+
+  if (rc == 0)
+    {
+      close (fd);
+      return 0;
+    }
+
+  if (rc < 0)
+    {
+      int saved = errno;
+
+      close (fd);
+      errno = saved;
+      return -1;
+    }
+
+  n = read (fd, banner, sizeof (banner) - 1);
+  close (fd);
+
+  if (n < 0)
+    {
+      if (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR)
+        return 0;
+      return -1;
+    }
+
+  if (n == 0)
+    return 0;
+
+  banner[n] = '\0';
+
+  return strncmp (banner, prefix, prefix_len) == 0 ? 1 : 0;
+}
+
 static int
 try_connect (int port,
              int attempt_ms)
@@ -936,10 +1363,7 @@ try_connect (int port,
 
   rc = connect (fd, (struct sockaddr *) &address, sizeof (address));
   if (rc == 0)
-    {
-      close (fd);
-      return 1;
-    }
+    return read_ssh_banner (fd, attempt_ms);
 
   if (errno != EINPROGRESS)
     {
@@ -976,12 +1400,13 @@ try_connect (int port,
       return -1;
     }
 
-  close (fd);
+  if (error != 0)
+    {
+      close (fd);
+      return error == ECONNREFUSED ? 0 : -1;
+    }
 
-  if (error == 0)
-    return 1;
-
-  return error == ECONNREFUSED ? 0 : -1;
+  return read_ssh_banner (fd, attempt_ms);
 }
 
 static PyObject *
@@ -999,6 +1424,26 @@ Sandbox_host_public_key_get (SandboxObject *self,
     Py_RETURN_NONE;
 
   return PyUnicode_FromString (self->host_public_key);
+}
+
+static PyObject *
+Sandbox_client_key_get (SandboxObject *self,
+                        void          *Py_UNUSED (closure))
+{
+  if (self->client_key == NULL)
+    Py_RETURN_NONE;
+
+  return PyUnicode_FromString (self->client_key);
+}
+
+static PyObject *
+Sandbox_connect_command_get (SandboxObject *self,
+                             void          *Py_UNUSED (closure))
+{
+  if (self->connect_command == NULL)
+    Py_RETURN_NONE;
+
+  return PyUnicode_FromString (self->connect_command);
 }
 
 static PyObject *
@@ -1052,7 +1497,7 @@ Sandbox_wait_ready (SandboxObject *self,
       attempt = try_connect (self->port, 200);
       if (attempt < 0)
         return PyErr_SetFromErrno (PyExc_OSError);
-      if (attempt > 0)
+      if (attempt > 0 && port_is_served_by_sandbox (self->port, self->pid))
         Py_RETURN_TRUE;
 
       if (monotonic_now () >= deadline)
@@ -1098,6 +1543,13 @@ static PyGetSetDef Sandbox_getset[] = {
     "known_hosts as \"[127.0.0.1]:<port> <key>\" to pin it.", NULL },
   { "workspace", (getter) Sandbox_workspace_get, NULL,
     "Host directory bind-mounted writable at ~/work inside the sandbox.", NULL },
+  { "client_key", (getter) Sandbox_client_key_get, NULL,
+    "Private key to connect with, when interactive() generated one itself because no\n"
+    "public_key was given; None otherwise. It lives in the workspace, so this is a\n"
+    "convenience for tests and experiments, not a security boundary.", NULL },
+  { "connect_command", (getter) Sandbox_connect_command_get, NULL,
+    "A ready-made ssh command line that connects to this sandbox with client_key and\n"
+    "pins its host key; None when interactive() was given a public_key.", NULL },
 #endif
   { NULL, NULL, NULL, NULL, NULL }
 };
@@ -1105,8 +1557,29 @@ static PyGetSetDef Sandbox_getset[] = {
 static void
 Sandbox_dealloc (SandboxObject *self)
 {
-  /* An un-reaped sandbox is left to the caller: waiting here would block
-   * the interpreter in a destructor. */
+  /* A sandbox nobody holds a handle for can never be reached again, so it
+   * goes away with its Sandbox: reaped if it has already finished, killed
+   * and reaped otherwise. Keep a reference for as long as the sandbox
+   * should run.
+   *
+   * This also runs at interpreter exit, for every Sandbox that is still
+   * alive: those sandboxes are killed too. The kill is followed by a
+   * bounded wait, never an unbounded one, so a sandbox that is slow to
+   * die cannot hang the interpreter. */
+  sandbox_take_down (self);
+
+  if (self->pidfd >= 0)
+    {
+      close (self->pidfd);
+      self->pidfd = -1;
+    }
+
+  if (self->lock != NULL)
+    {
+      PyThread_free_lock (self->lock);
+      self->lock = NULL;
+    }
+
   Py_XDECREF (self->options);
   self->options = NULL;
 
@@ -1114,6 +1587,10 @@ Sandbox_dealloc (SandboxObject *self)
   self->host_public_key = NULL;
   free (self->workspace);
   self->workspace = NULL;
+  free (self->client_key);
+  self->client_key = NULL;
+  free (self->connect_command);
+  self->connect_command = NULL;
 
   Py_TYPE (self)->tp_free ((PyObject *) self);
 }
@@ -1122,7 +1599,10 @@ static PyTypeObject SandboxType = {
   PyVarObject_HEAD_INIT (NULL, 0)
   .tp_name = "bwrap.Sandbox",
   .tp_doc = "Sandbox(pid, options)\n--\n\nA sandbox running in the background. Created by bwrap.spawn()\n"
-            "and bwrap.run_script(); it never waits on its own.",
+            "and bwrap.run_script(); it never waits on its own.\n\n"
+            "When the Sandbox object is garbage collected the sandbox is taken down with\n"
+            "it: reaped if it has already finished, killed and reaped otherwise. Keep a\n"
+            "reference for as long as the sandbox should run.",
   .tp_basicsize = sizeof (SandboxObject),
   .tp_itemsize = 0,
   .tp_flags = Py_TPFLAGS_DEFAULT,
@@ -1191,6 +1671,7 @@ static PyObject *
 spawn_with_command (PyObject *command,
                     PyObject *options)
 {
+  int liveness_fd;
   PyObject *options_obj;
   OptionsObject *opts;
   PyObject *keep = NULL;
@@ -1241,7 +1722,14 @@ spawn_with_command (PyObject *command,
     }
 
   Py_BEGIN_ALLOW_THREADS
-  rc = bwrap_spawn (opts->opts, &pid, &error);
+  liveness_fd = module_liveness_fd ();
+  if (liveness_fd < 0)
+    {
+      PyErr_SetFromErrno (PyExc_OSError);
+      return NULL;
+    }
+
+  rc = bwrap_spawn_with_liveness (opts->opts, liveness_fd, &pid, &error);
   Py_END_ALLOW_THREADS
 
   if (rc != 0)
@@ -1255,6 +1743,9 @@ spawn_with_command (PyObject *command,
   sandbox = (SandboxObject *) SandboxType.tp_alloc (&SandboxType, 0);
   if (sandbox == NULL)
     {
+      kill (pid, SIGKILL);
+      while (waitpid (pid, NULL, 0) == -1 && errno == EINTR)
+        ;
       Py_DECREF (options_obj);
       return NULL;
     }
@@ -1263,7 +1754,19 @@ spawn_with_command (PyObject *command,
   sandbox->reaped = 0;
   sandbox->status = -1;
   sandbox->port = -1; /* not an interactive sandbox */
+  sandbox->host_public_key = NULL;
+  sandbox->workspace = NULL;
+  sandbox->client_key = NULL;
+  sandbox->connect_command = NULL;
   sandbox->options = options_obj; /* steals the reference */
+  sandbox->pidfd = sandbox_open_pidfd (pid);
+  sandbox->lock = PyThread_allocate_lock ();
+
+  if (sandbox->lock == NULL)
+    {
+      Py_DECREF (sandbox); /* takes the sandbox down with it */
+      return PyErr_NoMemory ();
+    }
 
   return (PyObject *) sandbox;
 }
@@ -1365,7 +1868,10 @@ run_program_capture (const char  *path,
 
   *output = NULL;
 
-  if (pipe (pipe_fds) != 0)
+  /* O_CLOEXEC: a child started concurrently by another thread must not
+   * inherit the write end and keep the reader waiting. dup2() in the child
+   * clears the flag on the descriptor it targets. */
+  if (pipe2 (pipe_fds, O_CLOEXEC) != 0)
     return -1;
 
   pid = fork ();
@@ -1596,7 +2102,7 @@ parent_dir (const char *path)
  * normally a tmpfs, so that the key never touches a persistent file system
  * even for the moment before it is read into a descriptor. */
 static char *
-choose_key_parent (const char *workspace)
+choose_key_parent (const char *Py_UNUSED (workspace))
 {
   const char *runtime_dir = getenv ("XDG_RUNTIME_DIR");
   struct stat info;
@@ -1610,7 +2116,17 @@ choose_key_parent (const char *workspace)
   if (stat (path, &info) == 0 && S_ISDIR (info.st_mode))
     return strdup (path);
 
-  return parent_dir (workspace);
+  if (stat ("/dev/shm", &info) == 0 && S_ISDIR (info.st_mode))
+    return strdup ("/dev/shm");
+
+  /* No runtime directory means the private key would be written to a
+   * persistent file system, however briefly. Refuse instead. */
+  PyErr_Format (PyExc_OSError,
+                "no private directory for the host key: tried $XDG_RUNTIME_DIR (%s), "
+                "/run/user/%u and /dev/shm; set XDG_RUNTIME_DIR to a directory on "
+                "a tmpfs",
+                runtime_dir != NULL ? runtime_dir : "unset", (unsigned) getuid ());
+  return NULL;
 }
 
 /* Removes the host key, the public key file dropbearkey writes next to it
@@ -1644,6 +2160,118 @@ remove_key_dir (const char *key_dir,
       goto fail; \
   } while (0)
 
+
+/* Looks an executable up in PATH, so that a caller does not have to know
+ * where ssh-keygen lives. */
+static char *
+find_in_path (const char *name)
+{
+  const char *path = getenv ("PATH");
+  const char *cursor;
+
+  if (path == NULL)
+    return NULL;
+
+  for (cursor = path; *cursor != '\0'; )
+    {
+      const char *end = strchr (cursor, ':');
+      size_t len = end != NULL ? (size_t) (end - cursor) : strlen (cursor);
+      char *candidate = malloc (len + 1 + strlen (name) + 1);
+
+      if (candidate == NULL)
+        return NULL;
+
+      memcpy (candidate, cursor, len);
+      candidate[len] = '/';
+      strcpy (candidate + len + 1, name);
+
+      if (access (candidate, X_OK) == 0)
+        return candidate;
+
+      free (candidate);
+      if (end == NULL)
+        break;
+      cursor = end + 1;
+    }
+
+  return NULL;
+}
+
+static PyObject *interactive_start (const char *public_key,
+                                      const char *workspace_arg,
+                                      PyObject   *port_obj,
+                                      const char *init_arg,
+                                      const char *keygen_arg,
+                                      int        *port_unavailable,
+                                      int        *used_port);
+
+static PyObject *
+module_interactive (PyObject *Py_UNUSED (self),
+                    PyObject *args,
+                    PyObject *kwargs)
+{
+  static char *keywords[] = {
+    "public_key", "workspace", "port", "init_path", "keygen_path", NULL
+  };
+  PyObject *public_key_obj = Py_None;
+  const char *public_key = NULL;
+  const char *workspace_arg = NULL;
+  PyObject *port_obj = Py_None;
+  const char *init_arg = NULL;
+  const char *keygen_arg = NULL;
+  int port_unavailable = 0;
+  int used_port = -1;
+  int attempts = 0;
+  PyObject *result = NULL;
+
+  if (!PyArg_ParseTupleAndKeywords (args, kwargs, "Os|Ozz", keywords,
+                                    &public_key_obj, &workspace_arg, &port_obj,
+                                    &init_arg, &keygen_arg))
+    return NULL;
+
+  if (public_key_obj != Py_None)
+    {
+      if (!PyUnicode_Check (public_key_obj))
+        {
+          PyErr_SetString (PyExc_TypeError, "public_key must be a string or None");
+          return NULL;
+        }
+
+      public_key = PyUnicode_AsUTF8 (public_key_obj);
+      if (public_key == NULL)
+        return NULL;
+    }
+
+  for (attempts = 1; attempts <= 3; attempts++)
+    {
+      result = interactive_start (public_key, workspace_arg, port_obj,
+                                  init_arg, keygen_arg,
+                                  &port_unavailable, &used_port);
+
+      /* A port the caller asked for is never retried: it is either free or
+       * it is not. A port we picked ourselves may have been taken between
+       * the probe and the bind, so try another one. */
+      if (result != NULL || !port_unavailable || port_obj != Py_None)
+        break;
+    }
+
+  if (result == NULL && port_unavailable && !PyErr_Occurred ())
+    {
+      if (port_obj != Py_None)
+        PyErr_Format (PyExc_OSError,
+                      "the SSH server could not listen on 127.0.0.1:%d: the sandbox "
+                      "exited before it was ready, so the port is most likely in use",
+                      used_port);
+      else
+        PyErr_Format (PyExc_OSError,
+                      "the SSH server could not listen on any of %d free ports on "
+                      "127.0.0.1: the sandbox exited before it was ready every time",
+                      attempts);
+    }
+
+  return result;
+}
+
 /* interactive(public_key, workspace, port=None, init_path=None,
  *              keygen_path=None)
  *
@@ -1657,22 +2285,74 @@ remove_key_dir (const char *key_dir,
  * removed before the sandbox starts, and authorized_keys never touches the
  * disk at all. The workspace belongs to the caller: it is created when it
  * does not exist and is never removed here. */
-static PyObject *
-module_interactive (PyObject *Py_UNUSED (self),
-                    PyObject *args,
-                    PyObject *kwargs)
+/* How the start-up of an interactive sandbox went. */
+enum {
+  STARTUP_READY,    /* the SSH server answered with its banner */
+  STARTUP_STARTING, /* still alive, not answering yet */
+  STARTUP_DIED      /* the supervisor is gone, so the server never listened */
+};
+
+/* Watches a freshly started interactive sandbox for a short while: an SSH
+ * server that cannot bind its port (it is taken by someone else) makes
+ * dropbear exit at once, and that has to be told apart from a server that
+ * is merely slow. */
+static int
+sandbox_startup_state (pid_t pid,
+                       int   port)
 {
-  static char *keywords[] = {
-    "public_key", "workspace", "port", "init_path", "keygen_path", NULL
-  };
+  struct timespec pause = { 0, 20000000 }; /* 20 ms */
+  double deadline = monotonic_now () + 2.0;
+
+  for (;;)
+    {
+      int status = 0;
+      pid_t rc;
+      int attempt;
+
+      rc = waitpid (pid, &status, WNOHANG);
+      if (rc > 0 || (rc < 0 && errno == ECHILD))
+        return STARTUP_DIED;
+
+      attempt = try_connect (port, 100);
+      if (attempt > 0)
+        {
+          /* A banner from a stranger on our port is not readiness. */
+          if (port_is_served_by_sandbox (port, pid))
+            return STARTUP_READY;
+
+          rc = waitpid (pid, &status, WNOHANG);
+          if (rc > 0 || (rc < 0 && errno == ECHILD))
+            return STARTUP_DIED;
+        }
+
+      if (monotonic_now () >= deadline)
+        return STARTUP_STARTING;
+
+      Py_BEGIN_ALLOW_THREADS
+      nanosleep (&pause, NULL);
+      Py_END_ALLOW_THREADS
+    }
+}
+
+/* One attempt at starting an interactive sandbox. Sets *port_unavailable
+ * when the sandbox died before its SSH server was ready, and *used_port to
+ * the port it was given. Returns NULL with an exception set for every
+ * other failure. */
+static PyObject *
+interactive_start (const char *public_key,
+                   const char *workspace_arg,
+                   PyObject   *port_obj,
+                   const char *init_arg,
+                   const char *keygen_arg,
+                   int        *port_unavailable,
+                   int        *used_port)
+{
+  int liveness_fd;
   static const char *const host_directories[] = {
     "/usr", "/bin", "/sbin", "/lib", "/lib64", "/etc"
   };
-  const char *public_key = NULL;
-  const char *workspace_arg = NULL;
-  PyObject *port_obj = Py_None;
-  const char *init_arg = NULL;
-  const char *keygen_arg = NULL;
+  const char *public_key_line = NULL; /* public_key without trailing space */
+  size_t public_key_len = 0;
   const char *init_path;
   const char *keygen_path;
   const char *home;
@@ -1688,6 +2368,11 @@ module_interactive (PyObject *Py_UNUSED (self),
   char *keys_dest = NULL;
   char *work_mount = NULL;
   char *port_argument = NULL;
+  char *generated_public_key = NULL;
+  char *client_keys_dir = NULL;
+  char *client_key = NULL;
+  char *connect_command = NULL;
+  char *ssh_keygen = NULL;
   int host_key_fd = -1;
   int keys_fd = -1;
   int port = -1;
@@ -1697,16 +2382,139 @@ module_interactive (PyObject *Py_UNUSED (self),
   PyObject *result = NULL;
   SandboxObject *sandbox = NULL;
 
-  if (!PyArg_ParseTupleAndKeywords (args, kwargs, "ss|Ozz", keywords,
-                                    &public_key, &workspace_arg, &port_obj,
-                                    &init_arg, &keygen_arg))
-    return NULL;
+  *port_unavailable = 0;
+  *used_port = -1;
 
-  if (public_key[0] == '\0')
+  /* Without a public key of the caller, generate a throw-away pair inside
+   * the workspace and authorize it. It keeps a test or a quick experiment
+   * free of key juggling; it is not a security boundary, since the private
+   * key sits in the workspace next to the sandbox. */
+  if (public_key == NULL)
     {
-      PyErr_SetString (PyExc_ValueError, "public_key must not be empty");
-      return NULL;
+      char template[PATH_MAX];
+      struct stat info;
+
+      if (mkdir (workspace_arg, 0700) != 0 && errno != EEXIST)
+        {
+          PyErr_SetFromErrnoWithFilename (PyExc_OSError, workspace_arg);
+          return NULL;
+        }
+
+      if (stat (workspace_arg, &info) != 0 || !S_ISDIR (info.st_mode))
+        {
+          PyErr_Format (PyExc_OSError, "%s is not a directory", workspace_arg);
+          return NULL;
+        }
+
+      ssh_keygen = find_in_path ("ssh-keygen");
+      if (ssh_keygen == NULL)
+        {
+          PyErr_SetString (PyExc_OSError,
+                           "no public_key was given and ssh-keygen is not installed");
+          return NULL;
+        }
+
+      if ((size_t) snprintf (template, sizeof (template), "%s/.bwrap-client-key-XXXXXX",
+                             workspace_arg) >= sizeof (template))
+        {
+          free (ssh_keygen);
+          PyErr_SetString (PyExc_ValueError, "the workspace path is too long");
+          return NULL;
+        }
+
+      {
+        /* mkdtemp() returns the buffer it was given, which lives on this
+         * stack frame; keep a copy of it. */
+        char *made = mkdtemp (template);
+
+        if (made == NULL)
+          {
+            free (ssh_keygen);
+            PyErr_SetFromErrnoWithFilename (PyExc_OSError, template);
+            return NULL;
+          }
+
+        client_keys_dir = strdup (made);
+        if (client_keys_dir == NULL)
+          {
+            free (ssh_keygen);
+            return PyErr_NoMemory ();
+          }
+      }
+
+      client_key = xasprintf ("%s/client", client_keys_dir);
+
+      {
+        char *const keygen_argv[] = {
+          ssh_keygen, "-q", "-t", "ed25519", "-N", "", "-f", client_key, NULL
+        };
+
+        Py_BEGIN_ALLOW_THREADS
+        rc = run_program (ssh_keygen, keygen_argv);
+        Py_END_ALLOW_THREADS
+
+        if (rc != 0)
+          {
+            PyErr_Format (PyExc_OSError, "ssh-keygen could not create %s", client_key);
+            goto fail;
+          }
+      }
+
+      {
+        cleanup_free char *public_key_path = xasprintf ("%s.pub", client_key);
+        cleanup_free char *contents = NULL;
+        size_t size = 0;
+        int fd = open (public_key_path, O_RDONLY | O_CLOEXEC);
+
+        if (fd < 0)
+          {
+            PyErr_SetFromErrnoWithFilename (PyExc_OSError, public_key_path);
+            goto fail;
+          }
+
+        contents = load_file_data (fd, &size);
+        close (fd);
+
+        if (contents == NULL)
+          {
+            PyErr_SetFromErrnoWithFilename (PyExc_OSError, public_key_path);
+            goto fail;
+          }
+
+        generated_public_key = strdup (contents);
+        if (generated_public_key == NULL)
+          {
+            PyErr_NoMemory ();
+            goto fail;
+          }
+      }
+
+      public_key = generated_public_key;
     }
+
+  {
+    size_t len = strlen (public_key);
+
+    while (len > 0 && (public_key[len - 1] == '\n' || public_key[len - 1] == '\r' ||
+                       public_key[len - 1] == ' ' || public_key[len - 1] == '\t'))
+      len--;
+
+    if (len == 0)
+      {
+        PyErr_SetString (PyExc_ValueError, "public_key must not be empty");
+        return NULL;
+      }
+
+    if (memchr (public_key, '\n', len) != NULL || memchr (public_key, '\r', len) != NULL)
+      {
+        PyErr_SetString (PyExc_ValueError,
+                         "public_key must be a single authorized_keys line");
+        return NULL;
+      }
+
+    public_key_line = public_key;
+    public_key_len = len;
+  }
 
   if (workspace_arg[0] == '\0')
     {
@@ -1742,6 +2550,8 @@ module_interactive (PyObject *Py_UNUSED (self),
       if (port < 0)
         return PyErr_SetFromErrno (PyExc_OSError);
     }
+
+  *used_port = port;
 
   init_path = resolve_tool (init_arg, BWRAP_SSH_INIT_BUILD_PATH, BWRAP_SSH_INIT_INSTALL_PATH);
   keygen_path = resolve_tool (keygen_arg, BWRAP_DROPBEARKEY_BUILD_PATH,
@@ -1873,7 +2683,7 @@ module_interactive (PyObject *Py_UNUSED (self),
     }
 
   {
-    size_t len = strlen (public_key);
+    size_t len = public_key_len;
     char *line = malloc (len + 2);
     size_t written = 0;
 
@@ -1883,7 +2693,7 @@ module_interactive (PyObject *Py_UNUSED (self),
         goto fail;
       }
 
-    memcpy (line, public_key, len);
+    memcpy (line, public_key_line, len);
     line[len] = '\n';
     line[len + 1] = '\0';
 
@@ -1972,11 +2782,26 @@ module_interactive (PyObject *Py_UNUSED (self),
   }
 
   Py_BEGIN_ALLOW_THREADS
-  rc = bwrap_spawn (opts, &pid, &error);
+  liveness_fd = module_liveness_fd ();
+  if (liveness_fd < 0)
+    {
+      PyErr_SetFromErrno (PyExc_OSError);
+      goto fail;
+    }
+
+  rc = bwrap_spawn_with_liveness (opts, liveness_fd, &pid, &error);
   Py_END_ALLOW_THREADS
 
   if (rc != 0)
     goto fail;
+
+  if (sandbox_startup_state (pid, port) == STARTUP_DIED)
+    {
+      /* Already reaped by the probe above; the caller reports it. */
+      pid = -1;
+      *port_unavailable = 1;
+      goto fail;
+    }
 
   sandbox = (SandboxObject *) SandboxType.tp_alloc (&SandboxType, 0);
   if (sandbox == NULL)
@@ -1985,6 +2810,18 @@ module_interactive (PyObject *Py_UNUSED (self),
   sandbox->pid = pid;
   sandbox->reaped = 0;
   sandbox->status = -1;
+  sandbox->pidfd = sandbox_open_pidfd (pid);
+  sandbox->lock = PyThread_allocate_lock ();
+  pid = -1; /* the Sandbox object owns the supervisor from here on */
+
+  if (sandbox->lock == NULL)
+    {
+      /* The Sandbox object owns the supervisor now: dropping the reference
+       * takes the sandbox down and reaps it. */
+      PyErr_NoMemory ();
+      Py_DECREF (sandbox);
+      goto fail;
+    }
   sandbox->port = port;
   {
     PyObject *options_obj = Options_from_pointer (opts);
@@ -1992,16 +2829,39 @@ module_interactive (PyObject *Py_UNUSED (self),
     opts = NULL; /* the Options object owns it from here on */
     if (options_obj == NULL)
       {
-        Py_DECREF (sandbox);
+        sandbox->options = NULL;
+        Py_DECREF (sandbox); /* takes the sandbox down with it */
         goto fail;
       }
     sandbox->options = options_obj;
   }
 
+  if (client_key != NULL)
+    {
+      /* A known_hosts file with the host key of this sandbox, so that the
+       * command below can pin it. */
+      cleanup_free char *known_hosts = xasprintf ("%s/known_hosts", client_keys_dir);
+      FILE *hosts = fopen (known_hosts, "w");
+
+      if (hosts != NULL)
+        {
+          fprintf (hosts, "[127.0.0.1]:%d %s\n", port, host_public_key);
+          fclose (hosts);
+        }
+
+      connect_command = xasprintf ("ssh -i %s -o StrictHostKeyChecking=yes"
+                                   " -o UserKnownHostsFile=%s -p %d %s@127.0.0.1",
+                                   client_key, known_hosts, port, pw->pw_name);
+    }
+
   sandbox->host_public_key = host_public_key;
   sandbox->workspace = workspace;
+  sandbox->client_key = client_key;
+  sandbox->connect_command = connect_command;
   host_public_key = NULL;
   workspace = NULL;
+  client_key = NULL;
+  connect_command = NULL;
 
   result = (PyObject *) sandbox;
 
@@ -2014,11 +2874,20 @@ module_interactive (PyObject *Py_UNUSED (self),
   free (ssh_dir);
   free (keys_dest);
   free (work_mount);
+  free (ssh_keygen);
+  free (generated_public_key);
+  free (client_keys_dir);
   return result;
 
 fail:
   if (pid > 0 && result == NULL)
-    kill (pid, SIGKILL); /* the sandbox was started but could not be handed back */
+    {
+      /* The sandbox was started but could not be handed back: take it down
+       * and reap it, so that no supervisor is left behind. */
+      kill (pid, SIGKILL);
+      while (waitpid (pid, NULL, 0) == -1 && errno == EINTR)
+        ;
+    }
   if (keys_fd >= 0)
     close (keys_fd);
   if (host_key_fd >= 0)
@@ -2035,6 +2904,11 @@ fail:
   free (key_parent);
   free (host_public_key);
   free (workspace);
+  free (ssh_keygen);
+  free (generated_public_key);
+  free (client_keys_dir);
+  free (client_key);
+  free (connect_command);
 
   if (error != NULL)
     return raise_lib_error (error, "the interactive sandbox could not be built");
@@ -2068,13 +2942,133 @@ module_usage (PyObject *Py_UNUSED (self),
   Py_RETURN_NONE;
 }
 
+
+#ifdef BWRAP_HAVE_DOCKER
+
+#define MAX_DOCKER_LAYERS 128
+
+/* bwrap.docker_image(image, command, workspace=None, writable=None)
+ *
+ * A sandbox whose root file system is the layers of a locally pulled Docker
+ * image, used exactly as containerd stores them. The image must be present
+ * locally; nothing is fetched, converted or copied. */
+static PyObject *
+module_docker_image (PyObject *Py_UNUSED (self),
+                     PyObject *args,
+                     PyObject *kwargs)
+{
+  static char *keywords[] = { "image", "command", "workspace", "writable", NULL };
+  const char *image = NULL;
+  PyObject *command = NULL;
+  const char *workspace_arg = NULL;
+  const char *writable_arg = NULL;
+  int layer_fds[MAX_DOCKER_LAYERS];
+  size_t n_layers = 0;
+  size_t i;
+  char *error = NULL;
+  bwrap_options *opts = NULL;
+  PyObject *options_obj = NULL;
+  PyObject *result = NULL;
+
+  if (!PyArg_ParseTupleAndKeywords (args, kwargs, "sO|zz", keywords,
+                                    &image, &command, &workspace_arg,
+                                    &writable_arg))
+    return NULL;
+
+  if (bwrap_docker_resolve_layers (image, layer_fds, MAX_DOCKER_LAYERS,
+                                   &n_layers, &error) != 0)
+    return raise_lib_error (error, "the image could not be resolved");
+
+  opts = bwrap_options_new ();
+  if (opts == NULL)
+    {
+      for (i = 0; i < n_layers; i++)
+        close (layer_fds[i]);
+      return PyErr_NoMemory ();
+    }
+
+  if (writable_arg != NULL && mkdir_with_parents (writable_arg, 0755, TRUE) != 0)
+    {
+      PyErr_Format (PyExc_OSError, "the writable directory %s could not be created: %s",
+                    writable_arg, strerror (errno));
+      goto fail;
+    }
+
+  /* From here on the options object owns the layer descriptors. */
+  if (bwrap_options_set_rootfs_layers (opts, layer_fds, n_layers, writable_arg,
+                                       &error) != 0)
+    {
+      raise_lib_error (error, "the layers could not be used");
+      goto fail;
+    }
+
+  /* What an image root file system lacks and a program needs. */
+  if (bwrap_options_proc (opts, "/proc", &error) != 0 ||
+      bwrap_options_dev (opts, "/dev", &error) != 0 ||
+      bwrap_options_tmpfs (opts, "/tmp", &error) != 0 ||
+      bwrap_options_unshare (opts, BWRAP_UNSHARE_PID, &error) != 0 ||
+      bwrap_options_die_with_parent (opts, &error) != 0)
+    {
+      raise_lib_error (error, "the sandbox could not be built");
+      goto fail;
+    }
+
+  if (workspace_arg != NULL)
+    {
+      struct stat info;
+
+      if (stat (workspace_arg, &info) != 0 || !S_ISDIR (info.st_mode))
+        {
+          PyErr_Format (PyExc_OSError, "%s is not a directory", workspace_arg);
+          goto fail;
+        }
+
+      if (bwrap_options_dir (opts, "/workspace", &error) != 0 ||
+          bwrap_options_bind (opts, workspace_arg, "/workspace", 0, &error) != 0)
+        {
+          raise_lib_error (error, "the workspace could not be shared");
+          goto fail;
+        }
+    }
+
+  options_obj = Options_from_pointer (opts);
+  opts = NULL; /* owned by the Options object from here on */
+  if (options_obj == NULL)
+    return NULL;
+
+  result = spawn_with_command (command, options_obj);
+  Py_DECREF (options_obj);
+  return result;
+
+fail:
+  if (opts != NULL)
+    bwrap_options_free (opts);
+  return NULL;
+}
+
+#endif /* BWRAP_HAVE_DOCKER */
+
 static PyMethodDef module_methods[] = {
+#ifdef BWRAP_HAVE_DOCKER
+  { "docker_image", (PyCFunction) (void (*) (void)) module_docker_image,
+    METH_VARARGS | METH_KEYWORDS,
+    "docker_image(image, command, workspace=None, writable=None)\n--\n\n"
+    "Start a background sandbox whose root file system is the layers of a locally\n"
+    "pulled Docker image, used exactly as they are stored, and return a Sandbox\n"
+    "immediately. command is the argument vector to run inside it; workspace is a\n"
+    "host directory shared at /workspace; writable is a host directory that keeps\n"
+    "the changes the sandbox makes (by default they live on a tmpfs and are gone\n"
+    "with the sandbox). The image must be present locally: nothing is fetched." },
+#endif
   { "spawn", (PyCFunction) (void (*) (void)) module_spawn, METH_VARARGS | METH_KEYWORDS,
     "spawn(command, options=None)\n--\n\nStart a sandbox running command in the background and\n"
-    "return a Sandbox immediately, without waiting for it." },
+    "return a Sandbox immediately, without waiting for it. The sandbox is taken down\n"
+    "when the returned Sandbox object is garbage collected, so keep a reference to\n"
+    "it for as long as the sandbox should run." },
   { "run_script", (PyCFunction) (void (*) (void)) module_run_script, METH_VARARGS | METH_KEYWORDS,
     "run_script(script, options=None)\n--\n\nStart a background sandbox that runs the script\n"
-    "text through /bin/sh -c and return a Sandbox immediately." },
+    "text through /bin/sh -c and return a Sandbox immediately. The sandbox is taken\n"
+    "down when the returned Sandbox object is garbage collected." },
 #ifdef BWRAP_HAVE_SSH
   { "interactive", (PyCFunction) (void (*) (void)) module_interactive, METH_VARARGS | METH_KEYWORDS,
     "interactive(public_key, workspace, port=None, init_path=None, keygen_path=None)\n--\n\n"
@@ -2084,7 +3078,8 @@ static PyMethodDef module_methods[] = {
     "the sandbox may write to; it is created when missing and never removed by the module.\n"
     "Nothing else is left on the host: the host key and authorized_keys exist only as\n"
     "descriptors. The Sandbox has .port, .host_public_key, .workspace and\n"
-    ".wait_ready(timeout=30.0)." },
+    ".wait_ready(timeout=30.0), and it is taken down when the Sandbox object is\n"
+    "garbage collected." },
 #endif
   { "version", (PyCFunction) module_version, METH_NOARGS,
     "version()\n--\n\nThe version of bubblewrap this module was built against." },

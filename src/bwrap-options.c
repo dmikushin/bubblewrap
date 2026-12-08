@@ -118,6 +118,7 @@ bwrap_options_new (void)
 {
   bwrap_options *opts = xcalloc (sizeof (bwrap_options));
 
+  opts->liveness_fd = -1;
   opts->opt_sandbox_uid = (uid_t) -1;
   opts->opt_sandbox_gid = (gid_t) -1;
   opts->opt_sync_fd = -1;
@@ -145,6 +146,11 @@ bwrap_options_free (bwrap_options *opts)
 
   if (opts == NULL)
     return;
+
+  free (opts->layer_fds);
+  opts->layer_fds = NULL;
+  free (opts->writable_dir);
+  opts->writable_dir = NULL;
 
   for (op = opts->ops; op != NULL; )
     {
@@ -279,6 +285,8 @@ bwrap_print_usage (FILE       *out,
            "    --perms OCTAL                Set permissions of next argument (--bind-data, --file, etc.)\n"
            "    --size BYTES                 Set size of next argument (only for --tmpfs)\n"
            "    --chmod OCTAL PATH           Change permissions of PATH (must already exist)\n"
+           "    --docker-image REF           Use the layers of the local Docker image REF as the root\n"
+           "    --docker-writable DIR        Keep the writable layer of --docker-image in DIR\n"
           );
 }
 
@@ -1855,6 +1863,45 @@ bwrap_options_parse_argv (bwrap_options    *opts,
   return bwrap_options_set_command (opts, argc, (const char *const *) argvp, error);
 }
 
+int
+bwrap_options_set_rootfs_layers (bwrap_options *opts,
+                                 const int     *layer_fds,
+                                 size_t          n_layers,
+                                 const char     *writable_dir,
+                                 char          **error)
+{
+  size_t i;
+
+  if (n_layers == 0)
+    return set_error (error, "at least one layer is needed");
+
+  for (i = 0; i < n_layers; i++)
+    if (layer_fds[i] < 0)
+      return set_error (error, "layer %zu is not a descriptor", i);
+
+  if (writable_dir != NULL && writable_dir[0] != '/')
+    return set_error (error, "the writable directory must be an absolute path");
+
+  if (opts->layer_fds != NULL)
+    {
+      free (opts->layer_fds);
+      opts->layer_fds = NULL;
+      opts->n_layers = 0;
+    }
+
+  free (opts->writable_dir);
+  opts->writable_dir = NULL;
+
+  opts->layer_fds = xcalloc (sizeof (int) * n_layers);
+  memcpy (opts->layer_fds, layer_fds, sizeof (int) * n_layers);
+  opts->n_layers = n_layers;
+
+  if (writable_dir != NULL)
+    opts->writable_dir = xstrdup (writable_dir);
+
+  return 0;
+}
+
 static void
 collect_fd (int    *fds,
             size_t  max_fds,
@@ -1876,6 +1923,9 @@ bwrap_options_collect_fds (const bwrap_options *opts,
 
   *n_fds = 0;
 
+  collect_fd (fds, max_fds, n_fds, opts->liveness_fd);
+  for (i = 0; i < opts->n_layers; i++)
+    collect_fd (fds, max_fds, n_fds, opts->layer_fds[i]);
   collect_fd (fds, max_fds, n_fds, opts->opt_userns_fd);
   collect_fd (fds, max_fds, n_fds, opts->opt_userns2_fd);
   collect_fd (fds, max_fds, n_fds, opts->opt_pidns_fd);

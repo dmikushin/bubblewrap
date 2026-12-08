@@ -3,15 +3,16 @@
 
 The init process of the sandbox is the SSH server itself, so there is no
 daemon to keep track of: the sandbox lives exactly as long as that process,
-and terminate() takes everything down with it. The login user is the user
-running this script, and the key below is authorized for it.
+and terminate() takes everything down with it.
 
-The workspace is yours: it is the one directory the sandbox can write to,
-and nothing else is left on the host when the sandbox is gone.
+No key is passed here, so the sandbox generates a throw-away client key in
+the workspace and hands back a ready-made command line. That is meant for
+tests and quick experiments - the private key sits in the workspace next to
+the sandbox, so it is not a security boundary. Pass your own public key as
+the first argument to interactive() when it is one.
 """
 
 import os
-import pwd
 import shutil
 import subprocess
 import sys
@@ -24,19 +25,14 @@ if not hasattr(bwrap, "interactive"):
     print("SKIP: this build has no SSH support (BWRAP_SSH=OFF)")
     sys.exit(0)
 
-if shutil.which("ssh-keygen") is None:
-    print("SKIP: ssh-keygen is not installed")
-    sys.exit(0)
-
-keys = scratch_dir("bwrap-keys-")
-client_key = os.path.join(keys, "client")
-subprocess.run(["ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-f", client_key],
-               check=True)
-with open(client_key + ".pub") as public_key_file:
-    public_key = public_key_file.read().strip()
-
 workspace = scratch_dir("bwrap-interactive-")
-sandbox = bwrap.interactive(public_key, workspace)
+
+try:
+    sandbox = bwrap.interactive(None, workspace)
+except OSError as error:
+    print("SKIP:", error)
+    shutil.rmtree(workspace, ignore_errors=True)
+    sys.exit(0)
 
 print("supervisor pid:", sandbox.pid)
 print("ssh port on the host loopback:", sandbox.port)
@@ -47,28 +43,20 @@ if not sandbox.wait_ready(timeout=30):
     print("the sandbox never started accepting connections")
     sandbox.terminate()
     sandbox.wait(timeout=10)
+    shutil.rmtree(workspace, ignore_errors=True)
     sys.exit(1)
 
 print("ready: the SSH server accepts connections")
+print("connect with:", sandbox.connect_command)
 
 if shutil.which("ssh") is None:
     print("SKIP: no ssh client to connect with")
 else:
-    user = pwd.getpwuid(os.getuid()).pw_name
-    known_hosts = os.path.join(keys, "known_hosts")
-    with open(known_hosts, "w") as hosts:
-        hosts.write("[127.0.0.1]:%d %s\n" % (sandbox.port,
-                                              sandbox.host_public_key))
-
     result = subprocess.run(
-        ["ssh", "-i", client_key,
-         "-o", "StrictHostKeyChecking=yes",
-         "-o", "UserKnownHostsFile=" + known_hosts,
-         "-p", str(sandbox.port),
-         f"{user}@127.0.0.1",
-         'echo "connected as $(id -un)"; '
-         'echo "pid 1 is: $(tr "\\0" " " < /proc/1/cmdline)"; '
-         'echo "written from the sandbox" > ~/work/from-ssh.txt'],
+        sandbox.connect_command.split() + [
+            'echo "connected as $(id -un)"; '
+            'echo "pid 1 is: $(tr \\0 \\  < /proc/1/cmdline)"; '
+            'echo "written from the sandbox" > ~/work/from-ssh.txt'],
         capture_output=True, text=True)
     print("ssh exit status:", result.returncode)
     print(result.stdout.strip())
@@ -79,3 +67,6 @@ sandbox.terminate()
 print("sandbox exit status after terminate():", sandbox.wait(timeout=10))
 print("files the session left in the workspace:",
       sorted(os.listdir(workspace)))
+
+# The workspace and the generated key were ours; nothing stays behind.
+shutil.rmtree(workspace, ignore_errors=True)

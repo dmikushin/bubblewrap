@@ -26,7 +26,9 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <signal.h>
 #include <sys/stat.h>
+#include <sys/wait.h>
 #include <time.h>
 #include <unistd.h>
 
@@ -339,6 +341,57 @@ test_unshare_flags_are_individual (void)
          "--unshare-all with --share-net keeps the network namespace");
 }
 
+
+/* A sandbox started with a liveness descriptor must be torn down as soon as
+ * the last copy of the write end is closed, and must keep running while it
+ * is open. */
+static void
+test_liveness_descriptor (void)
+{
+  const char *command[] = { "/bin/sh", "-c", "sleep 300" };
+  int pipe_fds[2];
+  bwrap_options *opts;
+  char *error = NULL;
+  pid_t pid = -1;
+  int status = -1;
+  int reaped;
+
+  if (pipe (pipe_fds) != 0)
+    {
+      printf ("not ok - pipe: %s\n", strerror (errno));
+      failures++;
+      return;
+    }
+
+  opts = minimal_sandbox (&error);
+  if (opts == NULL ||
+      bwrap_options_set_command (opts, 2, command, &error) != 0 ||
+      bwrap_spawn_with_liveness (opts, pipe_fds[0], &pid, &error) != 0)
+    {
+      printf ("not ok - could not start the sandbox: %s\n", error ? error : "?");
+      failures++;
+      free (error);
+      bwrap_options_free (opts);
+      close (pipe_fds[0]);
+      close (pipe_fds[1]);
+      return;
+    }
+
+  close (pipe_fds[0]); /* the supervisor holds its own copy */
+
+  reaped = waitpid (pid, &status, WNOHANG);
+  check (reaped == 0, "the sandbox keeps running while the descriptor is open");
+
+  close (pipe_fds[1]);
+
+  check (bwrap_wait (pid, &status) == 0, "the sandbox can be waited for");
+  check (status == 128 + SIGKILL,
+         "closing the descriptor takes the sandbox down");
+
+  free (error);
+  bwrap_options_free (opts);
+}
+
 int
 main (void)
 {
@@ -359,6 +412,7 @@ main (void)
   test_spawn_does_not_wait ();
   test_sandbox_is_isolated_from_the_caller ();
   test_unshare_flags_are_individual ();
+  test_liveness_descriptor ();
 
   printf ("1..%d\n", checks);
 

@@ -249,6 +249,23 @@ int bwrap_options_add_seccomp_fd (bwrap_options *opts,
                                   int            fd,
                                   char         **error);
 
+/* Builds the root file system of the sandbox from layers.
+ *
+ * layer_fds are detached mounts (as returned by open_tree() with
+ * OPEN_TREE_CLONE) of the directories that make up the image, the first
+ * one being the top-most layer; they are attached inside the sandbox and
+ * combined into an overlay file system. writable_dir is a host directory
+ * that receives the writable layer, or NULL for an ephemeral one that lives
+ * on a tmpfs and disappears with the sandbox.
+ *
+ * The descriptors are not duplicated: they must stay open until the
+ * sandbox has been started, and the sandbox takes them over. */
+int bwrap_options_set_rootfs_layers (bwrap_options *opts,
+                                     const int     *layer_fds,
+                                     size_t          n_layers,
+                                     const char     *writable_dir,
+                                     char          **error);
+
 /* Runs the sandbox in the calling process: it becomes the supervisor of
  * the sandbox, closes every file descriptor it does not need, blocks
  * SIGCHLD and returns the exit status of the sandbox. Errors are fatal
@@ -265,6 +282,22 @@ int bwrap_engine_run (bwrap_options *opts);
 int bwrap_spawn (bwrap_options *opts,
                  pid_t         *pid,
                  char         **error);
+
+/* Like bwrap_spawn(), but the supervisor also watches liveness_fd: as soon
+ * as that descriptor reports EOF or a hang-up - which is what happens when
+ * the last copy of its write end is closed, that is, when the process that
+ * created the sandbox is gone - the sandbox is torn down.
+ *
+ * Use this when the caller is a long-lived, multithreaded process.
+ * --die-with-parent binds the supervisor to the *thread* that created it
+ * (PR_SET_PDEATHSIG fires when the parent thread exits), so a sandbox
+ * started from a worker thread would die with that thread; a descriptor
+ * belongs to the process, not to a thread. The descriptor is not inherited
+ * by the sandbox itself, and the sandbox still dies with its supervisor. */
+int bwrap_spawn_with_liveness (bwrap_options *opts,
+                               int            liveness_fd,
+                               pid_t         *pid,
+                               char         **error);
 
 /* Waits for a sandbox started with bwrap_spawn() and stores its exit
  * status in *exit_status (128 + signal number if it was killed).

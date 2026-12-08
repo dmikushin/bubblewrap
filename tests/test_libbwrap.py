@@ -10,7 +10,9 @@ os.environ, no file descriptors of the caller inside the sandbox, no atexit
 handlers running in the supervisor process."""
 
 import atexit
+import gc
 import os
+import shutil
 import tempfile
 import threading
 import time
@@ -27,10 +29,18 @@ class BackgroundSandboxTest(unittest.TestCase):
         cls.parent_only = os.path.join(cls.tmpdir, "parent-only")
 
         def mark():
-            with open(cls.atexit_marker, "w"):
+            # The directory may already be gone by the time atexit runs.
+            try:
+                with open(cls.atexit_marker, "w"):
+                    pass
+            except OSError:
                 pass
 
         atexit.register(mark)
+
+    @classmethod
+    def tearDownClass(cls):
+        shutil.rmtree(cls.tmpdir, ignore_errors=True)
 
     def shared_options(self):
         """The same shape as the default sandbox: the directories a program
@@ -167,22 +177,74 @@ class BackgroundSandboxTest(unittest.TestCase):
                          "no process of the sandbox may outlive terminate()")
 
     def test_a_sandbox_survives_the_thread_that_spawned_it(self):
-        """die_with_parent is relative to the supervisor process, not to the
-        thread that called spawn()."""
+        """A sandbox is a process of its own: the thread that called spawn()
+        may come and go without taking the sandbox with it."""
+        tag = "bwrap-pytest-thread-%d" % os.getpid()
         box = {}
 
         def spawner():
-            box["sandbox"] = bwrap.run_script("sleep 300")
+            box["sandbox"] = bwrap.spawn(
+                ["/bin/sh", "-c", "while :; do sleep 5; done", tag])
 
         thread = threading.Thread(target=spawner)
         thread.start()
         thread.join()
 
-        time.sleep(0.5)
+        deadline = time.monotonic() + 10
+        while not self.processes_with_tag(tag) and time.monotonic() < deadline:
+            time.sleep(0.05)
         self.assertIsNone(box["sandbox"].poll(),
                           "the sandbox must outlive the thread that spawned it")
+        self.assertTrue(self.processes_with_tag(tag),
+                        "the command of the sandbox must still be running")
+
         box["sandbox"].terminate()
         box["sandbox"].wait(timeout=10)
+
+    def test_dropping_the_sandbox_takes_it_down(self):
+        """A sandbox nobody holds a handle for can never be reached again,
+        so it goes away with its Sandbox - and no zombie is left behind."""
+        tag = "bwrap-pytest-drop-%d" % os.getpid()
+        sandbox = bwrap.spawn(
+            ["/bin/sh", "-c", "while :; do sleep 5; done", tag])
+        pid = sandbox.pid
+
+        deadline = time.monotonic() + 10
+        while not self.processes_with_tag(tag) and time.monotonic() < deadline:
+            time.sleep(0.05)
+        self.assertTrue(self.processes_with_tag(tag),
+                        "the sandbox must be running")
+
+        del sandbox
+        gc.collect()
+
+        deadline = time.monotonic() + 10
+        while self.processes_with_tag(tag) and time.monotonic() < deadline:
+            time.sleep(0.05)
+        self.assertEqual(self.processes_with_tag(tag), [],
+                         "the sandbox must be gone once its object is")
+        self.assertFalse(os.path.exists("/proc/%d" % pid),
+                         "the supervisor must be reaped, not left as a zombie")
+
+    def test_two_threads_waiting_see_the_same_exit_status(self):
+        """Only one waiter collects the status; the other gets ECHILD and
+        must not replace what the first one found."""
+        sandbox = bwrap.run_script("sleep 0.5; exit 7")
+        results = []
+        barrier = threading.Barrier(2)
+
+        def waiter():
+            barrier.wait()
+            results.append(sandbox.wait())
+
+        threads = [threading.Thread(target=waiter) for _ in range(2)]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join()
+
+        self.assertEqual(sorted(results), [7, 7],
+                         "both waiters must see the real exit status")
 
     def test_the_supervisor_does_not_run_the_atexit_handlers(self):
         sandbox = bwrap.run_script("exit 0")

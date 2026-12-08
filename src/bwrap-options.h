@@ -131,6 +131,7 @@ struct bwrap_options
   uint32_t requested_caps[2];
 
   /* file descriptors */
+  int liveness_fd; /* watched by the supervisor, see bwrap_spawn_with_liveness() */
   int opt_sync_fd;
   int opt_block_fd;
   int opt_userns_block_fd;
@@ -161,6 +162,14 @@ struct bwrap_options
   int    next_perms;
   size_t next_size_arg;
   bool   size_option_used;
+
+  /* Root file system built from layers: each descriptor is a detached mount
+   * of one layer, the first one being the top-most layer. */
+  int   *layer_fds;
+  size_t n_layers;
+  /* Host directory that receives the writable layer, or NULL for an
+   * ephemeral one on tmpfs. */
+  char  *writable_dir; /* owned */
 
   /* the command to run inside the sandbox */
   int    command_argc;

@@ -99,9 +99,9 @@ add_library(bwrap_objects OBJECT
   src/bwrap-engine.c
   src/bwrap-options.c
   src/bwrap-spawn.c
-  bind-mount.c
-  network.c
-  utils.c
+  src/bind-mount.c
+  src/network.c
+  src/utils.c
 )
 set_target_properties(bwrap_objects PROPERTIES POSITION_INDEPENDENT_CODE ON)
 target_include_directories(bwrap_objects PUBLIC
@@ -133,9 +133,46 @@ endforeach()
 # The command line tool is a thin client over libbwrap, linked statically so
 # that the installed binary stays self-contained (it may be installed setuid
 # and re-executed through /proc/self/exe).
+# Docker images: the broker runs inside a container of the Docker daemon and
+# hands the layers over as detached mounts; the resolver drives it. Neither
+# is part of libbwrap, which only knows about layers.
+option(BWRAP_DOCKER "Build the Docker image layer support" ON)
+
+if(BWRAP_DOCKER)
+  add_executable(bwrap_docker_broker src/bwrap-docker-broker.c)
+  set_target_properties(bwrap_docker_broker PROPERTIES
+    OUTPUT_NAME bwrap-docker-broker
+    RUNTIME_OUTPUT_DIRECTORY ${CMAKE_CURRENT_BINARY_DIR}/libexec
+  )
+  target_compile_options(bwrap_docker_broker PRIVATE ${BWRAP_WARNINGS})
+
+  add_library(bwrap_docker STATIC src/bwrap-docker.c)
+  set_target_properties(bwrap_docker PROPERTIES POSITION_INDEPENDENT_CODE ON)
+  target_include_directories(bwrap_docker PUBLIC
+    ${CMAKE_CURRENT_BINARY_DIR}
+    ${CMAKE_CURRENT_SOURCE_DIR}
+    ${CMAKE_CURRENT_SOURCE_DIR}/src
+  )
+  target_compile_definitions(bwrap_docker PUBLIC _GNU_SOURCE)
+  target_compile_definitions(bwrap_docker PRIVATE
+    BWRAP_DOCKER_BROKER_BUILD_PATH="$<TARGET_FILE:bwrap_docker_broker>"
+    BWRAP_DOCKER_BROKER_INSTALL_PATH="${CMAKE_INSTALL_FULL_LIBEXECDIR}/bwrap/bwrap-docker-broker"
+  )
+  target_compile_options(bwrap_docker PRIVATE ${BWRAP_WARNINGS})
+  target_link_libraries(bwrap_docker PUBLIC bwrap_static)
+endif()
+
 add_executable(bwrap cli/main.c)
 target_link_libraries(bwrap PRIVATE bwrap_static)
+if(TARGET bwrap_docker)
+  target_link_libraries(bwrap PRIVATE bwrap_docker)
+  target_compile_definitions(bwrap PRIVATE BWRAP_DOCKER)
+endif()
 install(TARGETS bwrap RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR})
+if(TARGET bwrap_docker_broker)
+  install(TARGETS bwrap_docker_broker
+    RUNTIME DESTINATION ${CMAKE_INSTALL_LIBEXECDIR}/bwrap)
+endif()
 
 # The library and its public header, for embedders that link libbwrap
 # themselves. The Python extension is not installed: it is built and used
@@ -277,6 +314,14 @@ if(BWRAP_PYTHON_MODULE AND Python3_Interpreter_FOUND AND Python3_Development.Mod
     LIBRARY_OUTPUT_DIRECTORY ${CMAKE_CURRENT_BINARY_DIR}/python
   )
   target_link_libraries(bwrap_python PRIVATE bwrap_shared Python3::Module)
+  if(TARGET bwrap_docker)
+    target_sources(bwrap_python PRIVATE src/bwrap-docker.c)
+    target_compile_definitions(bwrap_python PRIVATE
+      BWRAP_HAVE_DOCKER
+      BWRAP_DOCKER_BROKER_BUILD_PATH="$<TARGET_FILE:bwrap_docker_broker>"
+      BWRAP_DOCKER_BROKER_INSTALL_PATH="${CMAKE_INSTALL_FULL_LIBEXECDIR}/bwrap/bwrap-docker-broker"
+    )
+  endif()
   if(TARGET bwrap_ssh_init)
     # interactive() disappears from the module when the SSH support is off.
     target_compile_definitions(bwrap_python PRIVATE
@@ -323,6 +368,26 @@ if(BWRAP_TESTS)
 
   add_test(NAME test-utils COMMAND test-utils)
   add_test(NAME test-libbwrap COMMAND test-libbwrap)
+
+  # A root file system built from layers, with two directories standing in
+  # for the layers of an image. Turning a directory into a detached mount
+  # needs CAP_SYS_ADMIN, so the test runs in its own user namespace.
+  find_program(UNSHARE_PROGRAM unshare)
+  if(UNSHARE_PROGRAM)
+    add_executable(test-rootfs-layers tests/test-rootfs-layers.c)
+    target_link_libraries(test-rootfs-layers PRIVATE bwrap_static)
+    target_compile_options(test-rootfs-layers PRIVATE ${BWRAP_WARNINGS})
+    set_target_properties(test-rootfs-layers PROPERTIES
+      RUNTIME_OUTPUT_DIRECTORY ${CMAKE_CURRENT_BINARY_DIR}/tests)
+    add_test(NAME test-rootfs-layers
+      COMMAND ${UNSHARE_PROGRAM} -rm $<TARGET_FILE:test-rootfs-layers>)
+  endif()
+
+  if(TARGET bwrap_docker)
+    add_test(NAME test-docker-image
+      COMMAND ${CMAKE_CURRENT_SOURCE_DIR}/tests/test-docker-image.sh
+              $<TARGET_FILE:bwrap>)
+  endif()
   set(script_tests
     test-run.sh
     test-seccomp.py
@@ -357,6 +422,7 @@ if(BWRAP_TESTS)
       03_offline_build.py
       04_interactive_ssh.py
       05_command_line_options.py
+      06_docker_image.py
     )
     foreach(example IN LISTS example_scripts)
       add_test(NAME example/${example}

@@ -20,6 +20,7 @@ PYTHONPATH=_build/python python3 examples/01_background_command.py
 | `03_offline_build.py` | running an untrusted build with no network and no write access to the host |
 | `04_interactive_ssh.py` | `interactive()`: the init process of the sandbox is the SSH server, reachable on the host loopback |
 | `05_command_line_options.py` | describing a sandbox with bwrap's own command line syntax via `parse_argv()` |
+| `docker-image.sh` | booting a sandbox from the layers of a locally pulled Docker image, with a writable layer that survives it |
 
 `common.py` holds the two helpers the examples share: `host_rootfs()` for
 the usual starting point (host read-only, private `/tmp`, `/proc`, `/dev`)
