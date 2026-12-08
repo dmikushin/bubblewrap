@@ -562,7 +562,8 @@ main (int argc, char **argv)
 
   if (pread (db_fd, meta_page, sizeof (meta_page), 0) != (ssize_t) sizeof (meta_page))
     {
-      fprintf (stderr, "read: %s\n", strerror (errno));
+      /* A short read leaves errno untouched, so say what happened. */
+      fprintf (stderr, "%s is too short to be a metadata database\n", argv[1]);
       return 1;
     }
 
@@ -639,7 +640,8 @@ main (int argc, char **argv)
           {
             fprintf (stderr,
                      "broker: no snapshot for layer %zu of the image (chain id %s); "
-                     "its layers are not unpacked - run \"docker create <image>\" once\n",
+                     "no snapshot of the daemon matches it: the layers of the image are not unpacked\n"
+                     "(run \"docker create <image>\" once), or the daemon names its snapshots differently\n",
                      layer, chain_id);
             return 3;
           }

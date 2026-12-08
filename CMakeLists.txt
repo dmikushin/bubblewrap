@@ -323,6 +323,9 @@ if(BWRAP_PYTHON_MODULE AND Python3_Interpreter_FOUND AND Python3_Development.Mod
     SUFFIX ".so"
     OUTPUT_NAME bwrap
     LIBRARY_OUTPUT_DIRECTORY ${CMAKE_CURRENT_BINARY_DIR}/python
+    # Only PyInit_bwrap leaves the module; the helpers compiled into it must
+    # not take over names such as die or warn in the interpreter.
+    C_VISIBILITY_PRESET hidden
   )
   target_link_libraries(bwrap_python PRIVATE bwrap_shared Python3::Module)
   # The installed module finds the installed library next to it.

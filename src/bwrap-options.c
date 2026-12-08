@@ -578,6 +578,72 @@ bwrap_options_set_chdir (bwrap_options *opts,
 }
 
 int
+bwrap_options_set_unknown_option_handler (bwrap_options          *opts,
+                                          bwrap_unknown_option_fn handler,
+                                          void                   *user_data)
+{
+  opts->unknown_option_handler = handler;
+  opts->unknown_option_user_data = user_data;
+  return 0;
+}
+
+int
+bwrap_options_set_base_env (bwrap_options     *opts,
+                            const char *const *entries,
+                            size_t             n_entries,
+                            char             **error)
+{
+  EnvOp *head = NULL;
+  EnvOp *tail = NULL;
+  size_t i;
+
+  /* The entries go in front of everything already recorded, so that the
+   * operations of the command line are applied after them. */
+  for (i = 0; i <= n_entries; i++)
+    {
+      EnvOp *env_op = xcalloc (sizeof (EnvOp));
+
+      if (i == 0)
+        env_op->type = ENV_OP_CLEAR;
+      else
+        {
+          const char *equals = strchr (entries[i - 1], '=');
+
+          if (equals == NULL)
+            {
+              free (env_op);
+              continue;
+            }
+
+          size_t name_length = (size_t) (equals - entries[i - 1]);
+
+          env_op->type = ENV_OP_SET;
+          env_op->name = xmalloc (name_length + 1);
+          memcpy (env_op->name, entries[i - 1], name_length);
+          env_op->name[name_length] = '\0';
+          env_op->value = xstrdup (equals + 1);
+        }
+
+      if (tail == NULL)
+        head = env_op;
+      else
+        tail->next = env_op;
+      tail = env_op;
+    }
+
+  if (tail != NULL)
+    {
+      tail->next = opts->env_ops;
+      opts->env_ops = head;
+      if (opts->last_env_op == NULL)
+        opts->last_env_op = tail;
+    }
+
+  (void) error;
+  return 0;
+}
+
+int
 bwrap_options_clearenv (bwrap_options *opts,
                         char         **error UNUSED)
 {
@@ -1827,6 +1893,25 @@ parse_args_recurse (bwrap_options  *opts,
         }
       else if (*arg == '-')
         {
+          if (opts->unknown_option_handler != NULL)
+            {
+              int consumed = 0;
+              int handled = opts->unknown_option_handler (arg, argv + 1, argc - 1,
+                                                          &consumed,
+                                                          opts->unknown_option_user_data,
+                                                          error);
+
+              if (handled < 0)
+                return -1;
+
+              if (handled > 0 || consumed < 0 || consumed > argc - 1)
+                return set_error (error, "Unknown option %s", arg);
+
+              argv += 1 + consumed;
+              argc -= 1 + consumed;
+              continue;
+            }
+
           return set_error (error, "Unknown option %s", arg);
         }
       else

@@ -104,6 +104,33 @@ BWRAP_API int bwrap_options_set_command (bwrap_options    *opts,
                                const char *const argv[],
                                char            **error);
 
+/* Called when the parser meets an option it does not know. Return 0 when
+ * the option was handled, with *consumed set to the number of arguments
+ * that follow it and belong to it; return 1 when the option is not the
+ * caller's own, so that the parser reports it as unknown; return -1 with a
+ * message in *error on failure. */
+typedef int (*bwrap_unknown_option_fn) (const char        *option,
+                                        const char *const *args,
+                                        int                n_args,
+                                        int               *consumed,
+                                        void              *user_data,
+                                        char             **error);
+
+/* Lets the embedding program handle options of its own inside the parsing
+ * loop, which is the only place that knows how many arguments the other
+ * options take. */
+BWRAP_API int bwrap_options_set_unknown_option_handler (bwrap_options          *opts,
+                                                        bwrap_unknown_option_fn handler,
+                                                        void                   *user_data);
+
+/* Records environment entries - each "NAME=value" - that are applied before
+ * everything the command line records, so that --setenv, --unsetenv and
+ * --clearenv still win over them. The environment is cleared first. */
+BWRAP_API int bwrap_options_set_base_env (bwrap_options     *opts,
+                                          const char *const *entries,
+                                          size_t             n_entries,
+                                          char             **error);
+
 /* Whether --help or --version was seen while parsing */
 BWRAP_API bool bwrap_options_help_requested (const bwrap_options *opts);
 BWRAP_API bool bwrap_options_version_requested (const bwrap_options *opts);

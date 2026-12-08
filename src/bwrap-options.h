@@ -177,6 +177,10 @@ struct bwrap_options
 
   char *opt_args_data; /* owned, backing store for --args */
 
+  /* An option the parser does not know is handed to this handler. */
+  bwrap_unknown_option_fn unknown_option_handler;
+  void                   *unknown_option_user_data;
+
   bool help_requested;
   bool version_requested;
 

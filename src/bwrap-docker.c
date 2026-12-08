@@ -610,56 +610,173 @@ remove_socket_dir (const char *dir,
 }
 
 
-/* The environment variables of the image configuration, "NAME=VALUE", in
- * the order the image lists them. */
+/* Runs docker with the given arguments and returns its standard output. */
+static int
+docker_capture (const char *const *argv,
+                char             **output,
+                char             **error)
+{
+  int pipe_fds[2];
+  pid_t child;
+  cleanup_free char *buffer = NULL;
+  size_t used = 0;
+  int status = 0;
+
+  if (pipe2 (pipe_fds, O_CLOEXEC) != 0)
+    return set_error (error, "pipe2: %s", strerror (errno));
+
+  child = fork ();
+  if (child == -1)
+    {
+      close (pipe_fds[0]);
+      close (pipe_fds[1]);
+      return set_error (error, "fork: %s", strerror (errno));
+    }
+
+  if (child == 0)
+    {
+      close (pipe_fds[0]);
+      dup2 (pipe_fds[1], STDOUT_FILENO);
+      close (pipe_fds[1]);
+      execvp (argv[0], (char *const *) argv);
+      _exit (127);
+    }
+
+  close (pipe_fds[1]);
+
+  for (;;)
+    {
+      char chunk[4096];
+      ssize_t got = read (pipe_fds[0], chunk, sizeof (chunk));
+
+      if (got == -1)
+        {
+          if (errno == EINTR)
+            continue;
+          break;
+        }
+
+      if (got == 0)
+        break;
+
+      buffer = xrealloc (buffer, used + (size_t) got + 1);
+      memcpy (buffer + used, chunk, (size_t) got);
+      used += (size_t) got;
+      buffer[used] = '\0';
+    }
+
+  close (pipe_fds[0]);
+
+  while (waitpid (child, &status, 0) == -1 && errno == EINTR)
+    ;
+
+  if (!WIFEXITED (status) || WEXITSTATUS (status) != 0)
+    return set_error (error, "docker %s failed", argv[1]);
+
+  *output = buffer;
+  buffer = NULL;
+  return 0;
+}
+
+/* Decodes one JSON string starting at *cursor, which must point at the
+ * opening quote, and advances *cursor past the closing quote. */
+static char *
+json_string (const char **cursor)
+{
+  const char *in = *cursor + 1;
+  char *out = xmalloc (strlen (in) + 1);
+  size_t used = 0;
+
+  while (*in != '\0' && *in != '"')
+    {
+      if (*in != '\\')
+        {
+          out[used++] = *in++;
+          continue;
+        }
+
+      in++;
+      switch (*in)
+        {
+        case '"': out[used++] = '"'; in++; break;
+        case '\\': out[used++] = '\\'; in++; break;
+        case '/': out[used++] = '/'; in++; break;
+        case 'b': out[used++] = '\b'; in++; break;
+        case 'f': out[used++] = '\f'; in++; break;
+        case 'n': out[used++] = '\n'; in++; break;
+        case 'r': out[used++] = '\r'; in++; break;
+        case 't': out[used++] = '\t'; in++; break;
+        case 'u':
+          {
+            unsigned code = 0;
+            int digits;
+
+            in++;
+            for (digits = 0; digits < 4 && *in != '\0'; digits++, in++)
+              code = code * 16 + (unsigned) (*in >= '0' && *in <= '9' ? *in - '0'
+                                 : (*in | 0x20) - 'a' + 10);
+
+            /* UTF-8 encode; surrogate pairs are not expected in an
+             * environment variable and are passed through as-is. */
+            if (code < 0x80)
+              out[used++] = (char) code;
+            else if (code < 0x800)
+              {
+                out[used++] = (char) (0xc0 | (code >> 6));
+                out[used++] = (char) (0x80 | (code & 0x3f));
+              }
+            else
+              {
+                out[used++] = (char) (0xe0 | (code >> 12));
+                out[used++] = (char) (0x80 | ((code >> 6) & 0x3f));
+                out[used++] = (char) (0x80 | (code & 0x3f));
+              }
+            break;
+          }
+        default:
+          out[used++] = *in++;
+          break;
+        }
+    }
+
+  out[used] = '\0';
+  if (*in == '"')
+    in++;
+  *cursor = in;
+  return out;
+}
+
+/* The environment of the image, as the daemon reports it for its Config. */
 static int
 image_env (const char  *reference,
            char       ***env_out,
            size_t      *n_out,
            char       **error)
 {
-  cleanup_free char *encoded = NULL;
-  cleanup_free char *request = NULL;
+  const char *argv[] = {
+    "docker", "image", "inspect", "--format", "{{json .Config.Env}}", NULL, NULL
+  };
   cleanup_free char *answer = NULL;
   const char *cursor;
   char **env = NULL;
   size_t n = 0;
   size_t capacity = 0;
-  int status;
 
-  encoded = url_encode (reference);
-  request = strconcat3 ("/images/", encoded, "/json");
+  argv[5] = reference;
 
-  status = docker_request_full ("GET", request, NULL, &answer, error);
-  if (status < 0)
+  if (docker_capture (argv, &answer, error) != 0)
     return -1;
 
-  if (status == 404)
-    return set_error (error,
-                      "the image %s is not present locally; "
-                      "fetch it first, for example with \"docker pull %s\"",
-                      reference, reference);
+  cursor = answer;
+  while (*cursor != '\0' && *cursor != '[')
+    cursor++;
 
-  if (status != 200)
-    return set_error (error, "the Docker daemon answered for image %s with status %d",
-                      reference, status);
-
-  cursor = answer != NULL ? strstr (answer, "\"Env\":[") : NULL;
-  if (cursor == NULL)
-    {
-      *env_out = NULL;
-      *n_out = 0;
-      return 0;
-    }
-
-  cursor += strlen ("\"Env\":[");
+  if (*cursor == '[')
+    cursor++;
 
   while (*cursor != '\0' && *cursor != ']')
     {
-      const char *start;
       char *entry;
-      size_t length = 0;
-      int closed = 0;
 
       if (*cursor != '"')
         {
@@ -667,27 +784,7 @@ image_env (const char  *reference,
           continue;
         }
 
-      start = ++cursor;
-      while (*cursor != '\0' && !(*cursor == '"' && cursor[-1] != '\\'))
-        cursor++;
-
-      if (*cursor == '\0')
-        break;
-
-      entry = xcalloc ((size_t) (cursor - start) + 1);
-      {
-        const char *in;
-
-        for (in = start; in < cursor; in++)
-          {
-            if (*in == '\\' && in + 1 < cursor)
-              in++;
-            entry[length++] = *in;
-          }
-      }
-      entry[length] = '\0';
-      cursor++; /* the closing quote */
-      (void) closed;
+      entry = json_string (&cursor);
 
       if (n == capacity)
         {
@@ -727,33 +824,36 @@ bwrap_docker_apply_image_env (const char    *reference,
   size_t i;
   int has_path = 0;
 
+  if (geteuid () != getuid ())
+    return set_error (error,
+                      "Docker images cannot be used when bwrap runs with elevated "
+                      "privileges (it is installed setuid)");
+
   if (image_env (reference, &env, &n, error) != 0)
     return -1;
 
-  if (bwrap_options_clearenv (opts, error) != 0)
-    goto fail;
-
   for (i = 0; i < n; i++)
+    if (strncmp (env[i], "PATH=", 5) == 0)
+      has_path = 1;
+
+  if (!has_path)
     {
-      char *equals = strchr (env[i], '=');
+      char *entry = xasprintf ("PATH=%s", default_path);
+      char **bigger = realloc (env, (n + 1) * sizeof (char *));
 
-      if (equals == NULL)
-        continue;
-
-      *equals = '\0';
-      if (strcmp (env[i], "PATH") == 0)
-        has_path = 1;
-
-      if (bwrap_options_setenv (opts, env[i], equals + 1, error) != 0)
+      if (bigger == NULL)
         {
-          *equals = '=';
+          free (entry);
           goto fail;
         }
 
-      *equals = '=';
+      env = bigger;
+      env[n++] = entry;
     }
 
-  if (!has_path && bwrap_options_setenv (opts, "PATH", default_path, error) != 0)
+  /* In front of whatever the command line recorded, so that --setenv,
+   * --unsetenv and --clearenv still win. */
+  if (bwrap_options_set_base_env (opts, (const char *const *) env, n, error) != 0)
     goto fail;
 
   for (i = 0; i < n; i++)
@@ -795,6 +895,13 @@ bwrap_docker_resolve_layers (const char *reference,
 
   if (reference == NULL || reference[0] == '\0')
     return set_error (error, "no image reference was given");
+
+  /* Talking to Docker means running a program of the caller's choosing as
+   * root; that must never happen with elevated privileges. */
+  if (geteuid () != getuid ())
+    return set_error (error,
+                      "Docker images cannot be used when bwrap runs with elevated "
+                      "privileges (it is installed setuid)");
 
   if (broker == NULL || broker[0] == '\0')
     return set_error (error,
@@ -859,6 +966,9 @@ bwrap_docker_resolve_layers (const char *reference,
     {
       static const char *const fixed_arguments[] = {
         "docker", "run", "--rm", "--cap-add", "SYS_ADMIN",
+        /* The image may set a USER of its own, and the broker has to read a
+         * root-only directory. */
+        "--user", "0:0",
         /* Without an explicit entrypoint the image would run its own
          * program as root, with CAP_SYS_ADMIN and read access to the layers
          * of every image on the host. */
@@ -875,10 +985,10 @@ bwrap_docker_resolve_layers (const char *reference,
       for (i = 0; i < n_fixed; i++)
         argv[i] = (char *) fixed_arguments[i];
 
-      argv[8] = mount_snapshotter;
-      argv[10] = mount_socket;
-      argv[12] = mount_broker;
-      argv[13] = (char *) reference;
+      argv[10] = mount_snapshotter;
+      argv[12] = mount_socket;
+      argv[14] = mount_broker;
+      argv[15] = (char *) reference;
 
       for (i = 0; i < n_diff_ids; i++)
         {
