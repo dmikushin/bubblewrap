@@ -155,6 +155,17 @@ main (int    argc,
           free (filtered);
           return 1;
         }
+
+      /* The image brings its own environment; options given on the command
+       * line afterwards still apply on top of it. */
+      if (bwrap_docker_apply_image_env (image, opts, &error) != 0)
+        {
+          fprintf (stderr, "bwrap: %s\n", error);
+          free (error);
+          bwrap_options_free (opts);
+          free (filtered);
+          return 1;
+        }
     }
 
   if (bwrap_options_parse_argv (opts, filtered_argc - 1,

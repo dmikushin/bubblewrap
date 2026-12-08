@@ -459,11 +459,20 @@ broker_path (void)
   if (from_env != NULL && from_env[0] != '\0')
     return from_env;
 
+  /* An installed program uses the installed broker, even on a machine where
+   * a build tree is still lying around; the build tree is the fallback for
+   * running from it. */
+  if (BWRAP_DOCKER_BROKER_INSTALL_PATH[0] != '\0' &&
+      access (BWRAP_DOCKER_BROKER_INSTALL_PATH, X_OK) == 0)
+    return BWRAP_DOCKER_BROKER_INSTALL_PATH;
+
   if (BWRAP_DOCKER_BROKER_BUILD_PATH[0] != '\0' &&
       access (BWRAP_DOCKER_BROKER_BUILD_PATH, X_OK) == 0)
     return BWRAP_DOCKER_BROKER_BUILD_PATH;
 
-  return BWRAP_DOCKER_BROKER_INSTALL_PATH;
+  return BWRAP_DOCKER_BROKER_INSTALL_PATH[0] != '\0'
+           ? BWRAP_DOCKER_BROKER_INSTALL_PATH
+           : BWRAP_DOCKER_BROKER_BUILD_PATH;
 }
 
 static int
@@ -598,6 +607,165 @@ remove_socket_dir (const char *dir,
     unlink (socket_path);
   if (dir != NULL)
     rmdir (dir);
+}
+
+
+/* The environment variables of the image configuration, "NAME=VALUE", in
+ * the order the image lists them. */
+static int
+image_env (const char  *reference,
+           char       ***env_out,
+           size_t      *n_out,
+           char       **error)
+{
+  cleanup_free char *encoded = NULL;
+  cleanup_free char *request = NULL;
+  cleanup_free char *answer = NULL;
+  const char *cursor;
+  char **env = NULL;
+  size_t n = 0;
+  size_t capacity = 0;
+  int status;
+
+  encoded = url_encode (reference);
+  request = strconcat3 ("/images/", encoded, "/json");
+
+  status = docker_request_full ("GET", request, NULL, &answer, error);
+  if (status < 0)
+    return -1;
+
+  if (status == 404)
+    return set_error (error,
+                      "the image %s is not present locally; "
+                      "fetch it first, for example with \"docker pull %s\"",
+                      reference, reference);
+
+  if (status != 200)
+    return set_error (error, "the Docker daemon answered for image %s with status %d",
+                      reference, status);
+
+  cursor = answer != NULL ? strstr (answer, "\"Env\":[") : NULL;
+  if (cursor == NULL)
+    {
+      *env_out = NULL;
+      *n_out = 0;
+      return 0;
+    }
+
+  cursor += strlen ("\"Env\":[");
+
+  while (*cursor != '\0' && *cursor != ']')
+    {
+      const char *start;
+      char *entry;
+      size_t length = 0;
+      int closed = 0;
+
+      if (*cursor != '"')
+        {
+          cursor++;
+          continue;
+        }
+
+      start = ++cursor;
+      while (*cursor != '\0' && !(*cursor == '"' && cursor[-1] != '\\'))
+        cursor++;
+
+      if (*cursor == '\0')
+        break;
+
+      entry = xcalloc ((size_t) (cursor - start) + 1);
+      {
+        const char *in;
+
+        for (in = start; in < cursor; in++)
+          {
+            if (*in == '\\' && in + 1 < cursor)
+              in++;
+            entry[length++] = *in;
+          }
+      }
+      entry[length] = '\0';
+      cursor++; /* the closing quote */
+      (void) closed;
+
+      if (n == capacity)
+        {
+          size_t grown = capacity == 0 ? 8 : capacity * 2;
+          char **bigger = realloc (env, grown * sizeof (char *));
+
+          if (bigger == NULL)
+            {
+              free (entry);
+              while (n > 0)
+                free (env[--n]);
+              free (env);
+              return set_error (error, "out of memory");
+            }
+
+          env = bigger;
+          capacity = grown;
+        }
+
+      env[n++] = entry;
+    }
+
+  *env_out = env;
+  *n_out = n;
+  return 0;
+}
+
+int
+bwrap_docker_apply_image_env (const char    *reference,
+                              bwrap_options *opts,
+                              char         **error)
+{
+  static const char default_path[] =
+    "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin";
+  char **env = NULL;
+  size_t n = 0;
+  size_t i;
+  int has_path = 0;
+
+  if (image_env (reference, &env, &n, error) != 0)
+    return -1;
+
+  if (bwrap_options_clearenv (opts, error) != 0)
+    goto fail;
+
+  for (i = 0; i < n; i++)
+    {
+      char *equals = strchr (env[i], '=');
+
+      if (equals == NULL)
+        continue;
+
+      *equals = '\0';
+      if (strcmp (env[i], "PATH") == 0)
+        has_path = 1;
+
+      if (bwrap_options_setenv (opts, env[i], equals + 1, error) != 0)
+        {
+          *equals = '=';
+          goto fail;
+        }
+
+      *equals = '=';
+    }
+
+  if (!has_path && bwrap_options_setenv (opts, "PATH", default_path, error) != 0)
+    goto fail;
+
+  for (i = 0; i < n; i++)
+    free (env[i]);
+  free (env);
+  return 0;
+
+fail:
+  for (i = 0; i < n; i++)
+    free (env[i]);
+  free (env);
+  return -1;
 }
 
 int

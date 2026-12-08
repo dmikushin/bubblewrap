@@ -21,6 +21,7 @@
  * the calling process, and that bwrap_spawn() hands back a sandbox running
  * in the background. */
 
+#include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <stdio.h>
@@ -69,6 +70,36 @@ now (void)
 
   clock_gettime (CLOCK_MONOTONIC, &ts);
   return (double) ts.tv_sec + (double) ts.tv_nsec / 1e9;
+}
+
+static void
+remove_tree (const char *path)
+{
+  DIR *dir = opendir (path);
+  struct dirent *entry;
+
+  if (dir == NULL)
+    {
+      unlink (path);
+      return;
+    }
+
+  while ((entry = readdir (dir)) != NULL)
+    {
+      char child[4096];
+
+      if (strcmp (entry->d_name, ".") == 0 || strcmp (entry->d_name, "..") == 0)
+        continue;
+
+      if ((size_t) snprintf (child, sizeof (child), "%s/%s", path, entry->d_name) >=
+          sizeof (child))
+        continue;
+
+      remove_tree (child);
+    }
+
+  closedir (dir);
+  rmdir (path);
 }
 
 static bwrap_options *
@@ -365,7 +396,7 @@ test_liveness_descriptor (void)
 
   opts = minimal_sandbox (&error);
   if (opts == NULL ||
-      bwrap_options_set_command (opts, 2, command, &error) != 0 ||
+      bwrap_options_set_command (opts, 3, command, &error) != 0 ||
       bwrap_spawn_with_liveness (opts, pipe_fds[0], &pid, &error) != 0)
     {
       printf ("not ok - could not start the sandbox: %s\n", error ? error : "?");
@@ -379,8 +410,12 @@ test_liveness_descriptor (void)
 
   close (pipe_fds[0]); /* the supervisor holds its own copy */
 
+  /* An implementation that took the sandbox down would need a moment to do
+   * it; checking right after spawn() could never fail. */
+  usleep (300 * 1000);
   reaped = waitpid (pid, &status, WNOHANG);
-  check (reaped == 0, "the sandbox keeps running while the descriptor is open");
+  check (reaped == 0,
+         "the sandbox is still running 300 ms later, while the descriptor is open");
 
   close (pipe_fds[1]);
 
@@ -415,6 +450,9 @@ main (void)
   test_liveness_descriptor ();
 
   printf ("1..%d\n", checks);
+
+  /* The directory is ours; nothing of it stays on the host. */
+  remove_tree (tmpdir);
 
   if (failures > 0)
     {

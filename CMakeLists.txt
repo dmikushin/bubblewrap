@@ -103,7 +103,11 @@ add_library(bwrap_objects OBJECT
   src/network.c
   src/utils.c
 )
-set_target_properties(bwrap_objects PROPERTIES POSITION_INDEPENDENT_CODE ON)
+set_target_properties(bwrap_objects PROPERTIES
+  POSITION_INDEPENDENT_CODE ON
+  # Only what include/bwrap.h marks as BWRAP_API leaves the shared library.
+  C_VISIBILITY_PRESET hidden
+)
 target_include_directories(bwrap_objects PUBLIC
   ${CMAKE_CURRENT_BINARY_DIR}
   ${CMAKE_CURRENT_SOURCE_DIR}
@@ -115,6 +119,10 @@ target_compile_options(bwrap_objects PRIVATE ${BWRAP_WARNINGS})
 
 add_library(bwrap_static STATIC $<TARGET_OBJECTS:bwrap_objects>)
 add_library(bwrap_shared SHARED $<TARGET_OBJECTS:bwrap_objects>)
+set_target_properties(bwrap_shared PROPERTIES
+  VERSION ${PROJECT_VERSION}
+  SOVERSION ${PROJECT_VERSION_MAJOR}
+)
 foreach(bwrap_library bwrap_static bwrap_shared)
   set_target_properties(${bwrap_library} PROPERTIES OUTPUT_NAME bwrap)
   target_include_directories(${bwrap_library} PUBLIC
@@ -317,8 +325,18 @@ if(BWRAP_PYTHON_MODULE AND Python3_Interpreter_FOUND AND Python3_Development.Mod
     LIBRARY_OUTPUT_DIRECTORY ${CMAKE_CURRENT_BINARY_DIR}/python
   )
   target_link_libraries(bwrap_python PRIVATE bwrap_shared Python3::Module)
+  # The installed module finds the installed library next to it.
+  set_target_properties(bwrap_python PROPERTIES
+    INSTALL_RPATH "$ORIGIN/../.."
+  )
+  install(TARGETS bwrap_python
+    LIBRARY DESTINATION ${CMAKE_INSTALL_LIBDIR}/bwrap/python
+  )
   if(TARGET bwrap_docker)
-    target_sources(bwrap_python PRIVATE src/bwrap-docker.c)
+    # The resolver is not part of libbwrap and uses the internal helpers of
+    # utils.c, which the shared library does not export; compile both into
+    # the module.
+    target_sources(bwrap_python PRIVATE src/bwrap-docker.c src/utils.c)
     target_compile_definitions(bwrap_python PRIVATE
       BWRAP_HAVE_DOCKER
       BWRAP_DOCKER_BROKER_BUILD_PATH="$<TARGET_FILE:bwrap_docker_broker>"
@@ -380,10 +398,17 @@ if(BWRAP_TESTS)
     add_executable(test-rootfs-layers tests/test-rootfs-layers.c)
     target_link_libraries(test-rootfs-layers PRIVATE bwrap_static)
     target_compile_options(test-rootfs-layers PRIVATE ${BWRAP_WARNINGS})
+
+    # The program the layer-only sandbox runs. It has to be static: the
+    # sandbox has nothing of the host in it.
+    add_executable(layer-probe tests/layer-probe.c)
+    target_link_options(layer-probe PRIVATE -static)
+
     set_target_properties(test-rootfs-layers PROPERTIES
       RUNTIME_OUTPUT_DIRECTORY ${CMAKE_CURRENT_BINARY_DIR}/tests)
     add_test(NAME test-rootfs-layers
-      COMMAND ${UNSHARE_PROGRAM} -rm $<TARGET_FILE:test-rootfs-layers>)
+      COMMAND ${UNSHARE_PROGRAM} -rm $<TARGET_FILE:test-rootfs-layers>
+              $<TARGET_FILE:layer-probe>)
   endif()
 
   if(TARGET bwrap_docker)

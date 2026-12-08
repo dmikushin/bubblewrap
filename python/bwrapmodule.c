@@ -1183,32 +1183,59 @@ Sandbox_kill (SandboxObject *self,
 /* One connection attempt to 127.0.0.1:port, giving up after attempt_ms.
  * Returns 1 when the server accepted the connection, 0 when nothing is
  * listening yet, -1 on an unexpected error. */
-/* The inode of the listening TCP socket on 127.0.0.1:port, or 0. */
+/* The inodes of the listening sockets that can accept a connection to
+ * 127.0.0.1:port. Comparing the port number alone is not enough: a socket
+ * bound to another address (127.0.0.2, say) has the same port and would be
+ * taken for the server of the sandbox. IPv6 sockets are read as well. */
+#define MAX_LISTENING_INODES 8
+
 static int
-listening_socket_inode (int            port,
-                        unsigned long *inode)
+address_serves_loopback (const char *address)
 {
-  FILE *tcp = fopen ("/proc/net/tcp", "r");
+  /* /proc/net/tcp writes an IPv4 address as 8 hex digits in the byte order
+   * of the machine, /proc/net/tcp6 as 16 bytes, four per word. */
+  static const char *const candidates[] = {
+    "0100007F",                             /* 127.0.0.1 */
+    "00000000",                             /* 0.0.0.0, every IPv4 address */
+    "0000000000000000FFFF00000100007F",     /* ::ffff:127.0.0.1 */
+    "00000000000000000000000000000000",     /* ::, every address */
+  };
+  size_t i;
+
+  for (i = 0; i < sizeof (candidates) / sizeof (candidates[0]); i++)
+    if (strcasecmp (address, candidates[i]) == 0)
+      return 1;
+
+  return 0;
+}
+
+static int
+collect_listening_inodes (const char     *path,
+                          int             port,
+                          unsigned long  *inodes,
+                          int             max_inodes,
+                          int             n_inodes)
+{
+  FILE *tcp = fopen (path, "r");
   char line[512];
-  int found = 0;
 
   if (tcp == NULL)
-    return 0;
+    return n_inodes;
 
   /* Skip the header. */
   if (fgets (line, sizeof (line), tcp) == NULL)
     {
       fclose (tcp);
-      return 0;
+      return n_inodes;
     }
 
-  while (!found && fgets (line, sizeof (line), tcp) != NULL)
+  while (n_inodes < max_inodes && fgets (line, sizeof (line), tcp) != NULL)
     {
       char local[64];
       char state[8];
       unsigned long entry_inode = 0;
-      unsigned long entry_port = 0;
       char *colon;
+      int entry_port;
 
       /* The columns are: sl, local_address, rem_address, st, tx:rx,
        * tr:tm, retrnsmt, uid, timeout, inode. Several of them contain
@@ -1225,16 +1252,31 @@ listening_socket_inode (int            port,
       if (colon == NULL)
         continue;
 
-      entry_port = strtoul (colon + 1, NULL, 16);
-      if ((int) entry_port != port)
+      *colon = '\0';
+      entry_port = (int) strtoul (colon + 1, NULL, 16);
+
+      if (entry_port != port || !address_serves_loopback (local))
         continue;
 
-      *inode = entry_inode;
-      found = 1;
+      inodes[n_inodes++] = entry_inode;
     }
 
   fclose (tcp);
-  return found;
+  return n_inodes;
+}
+
+static int
+listening_socket_inodes (int            port,
+                         unsigned long *inodes,
+                         int            max_inodes)
+{
+  int n_inodes = 0;
+
+  n_inodes = collect_listening_inodes ("/proc/net/tcp", port, inodes,
+                                       max_inodes, n_inodes);
+  n_inodes = collect_listening_inodes ("/proc/net/tcp6", port, inodes,
+                                       max_inodes, n_inodes);
+  return n_inodes;
 }
 
 /* Whether pid is ancestor's child, grandchild and so on. */
@@ -1293,12 +1335,15 @@ static int
 port_is_served_by_sandbox (int   port,
                            pid_t supervisor_pid)
 {
-  unsigned long inode = 0;
+  unsigned long inodes[MAX_LISTENING_INODES];
+  int n_inodes;
+  int i;
   DIR *proc;
   struct dirent *entry;
   int served = 0;
 
-  if (!listening_socket_inode (port, &inode))
+  n_inodes = listening_socket_inodes (port, inodes, MAX_LISTENING_INODES);
+  if (n_inodes == 0)
     return 0;
 
   proc = opendir ("/proc");
@@ -1334,10 +1379,17 @@ port_is_served_by_sandbox (int   port,
             continue;
           target[len] = '\0';
 
-          if (strncmp (target, "socket:[", 8) == 0 &&
-              strtoul (target + 8, NULL, 10) == inode)
-            served = is_descendant_of ((pid_t) strtol (entry->d_name, NULL, 10),
-                                       supervisor_pid);
+          unsigned long inode;
+
+          if (strncmp (target, "socket:[", 8) != 0)
+            continue;
+
+          inode = strtoul (target + 8, NULL, 10);
+          for (i = 0; i < n_inodes; i++)
+            if (inodes[i] == inode &&
+                is_descendant_of ((pid_t) strtol (entry->d_name, NULL, 10),
+                                  supervisor_pid))
+              served = 1;
         }
 
       closedir (fds);
@@ -2860,13 +2912,26 @@ interactive_start (const char *public_key,
   INTERACTIVE_STEP (bwrap_options_ro_bind (opts, init_path, "/run/bwrap-ssh/init", 0, &error));
 
   {
-    const char *command[] = {
+    /* -E sends the log of the server to stderr, which is the stderr of the
+     * caller: every connection attempt - including the readiness probes of
+     * this module - would show up there. Keep it quiet unless the caller
+     * asks for the log with BWRAP_SSH_LOG. */
+    const char *quiet_command[] = {
+      "/run/bwrap-ssh/init", "-F", "-s",
+      "-p", port_argument,
+      "-r", "/run/bwrap-ssh/hostkey"
+    };
+    const char *verbose_command[] = {
       "/run/bwrap-ssh/init", "-F", "-E", "-s",
       "-p", port_argument,
       "-r", "/run/bwrap-ssh/hostkey"
     };
+    int verbose = getenv ("BWRAP_SSH_LOG") != NULL;
 
-    INTERACTIVE_STEP (bwrap_options_set_command (opts, 8, command, &error));
+    INTERACTIVE_STEP (bwrap_options_set_command (opts, verbose ? 8 : 7,
+                                                 verbose ? verbose_command
+                                                         : quiet_command,
+                                                 &error));
   }
 
   liveness_fd = module_liveness_fd ();
@@ -3116,6 +3181,15 @@ module_docker_image (PyObject *Py_UNUSED (self),
     }
 
   layers_owned = 1;
+
+  /* The environment of the image, and nothing of the caller's: an image
+   * root file system has its own PATH, and a variable of the caller has no
+   * business being visible to the code of an image. */
+  if (bwrap_docker_apply_image_env (image, opts, &error) != 0)
+    {
+      raise_lib_error (error, "the environment of the image could not be applied");
+      goto fail;
+    }
 
   /* What an image root file system lacks and a program needs. */
   if (bwrap_options_proc (opts, "/proc", &error) != 0 ||

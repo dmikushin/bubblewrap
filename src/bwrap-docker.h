@@ -9,6 +9,8 @@
 
 #include <stddef.h>
 
+#include "bwrap.h"
+
 /* Resolves reference - a Docker image reference such as "ubuntu:24.04" - to
  * the layers of the locally stored image and stores a detached mount of
  * every layer in layer_fds, top-most layer first.
@@ -25,5 +27,14 @@ int bwrap_docker_resolve_layers (const char *reference,
                                  size_t      max_layers,
                                  size_t     *n_layers,
                                  char      **error);
+
+/* Gives the sandbox the environment of the image and nothing of the
+ * caller's: the variables of the image configuration, in the order the
+ * image lists them, and a plain PATH when the configuration has none.
+ *
+ * Returns 0, or -1 with a malloc()ed message in *error. */
+int bwrap_docker_apply_image_env (const char     *reference,
+                                  bwrap_options  *opts,
+                                  char          **error);
 
 #endif /* BWRAP_DOCKER_H */

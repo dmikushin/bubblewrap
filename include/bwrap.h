@@ -23,6 +23,16 @@
 #include <stdio.h>
 #include <sys/types.h>
 
+/* The shared library exports these functions and nothing else: every other
+ * symbol of the library (the die family, the allocators, the syscall
+ * wrappers) stays internal, so that loading libbwrap cannot capture names in
+ * the process that loads it. */
+#if defined(__GNUC__) && __GNUC__ >= 4
+#define BWRAP_API __attribute__ ((visibility ("default")))
+#else
+#define BWRAP_API
+#endif
+
 #ifdef __cplusplus
 extern "C" {
 #endif
@@ -65,187 +75,187 @@ enum {
 };
 
 /* Lifetime */
-bwrap_options *bwrap_options_new (void);
-void           bwrap_options_free (bwrap_options *opts);
-void           bwrap_options_set_warn_handler (bwrap_options *opts,
+BWRAP_API bwrap_options *bwrap_options_new (void);
+BWRAP_API void           bwrap_options_free (bwrap_options *opts);
+BWRAP_API void           bwrap_options_set_warn_handler (bwrap_options *opts,
                                                bwrap_warn_fn  handler,
                                                void          *user_data);
 
 /* Version and usage, as printed by the command line tool */
-const char *bwrap_version_string (void);
-void        bwrap_print_usage (FILE       *out,
+BWRAP_API const char *bwrap_version_string (void);
+BWRAP_API void        bwrap_print_usage (FILE       *out,
                                const char *program_name);
 
 /* Parsing. bwrap_options_parse_argv() consumes the leading options of
  * argv and stores everything from the first non-option argument (or
  * after "--") as the command to run. */
-int bwrap_options_set_program_name (bwrap_options   *opts,
+BWRAP_API int bwrap_options_set_program_name (bwrap_options   *opts,
                                     const char      *argv0,
                                     char           **error);
-int bwrap_options_parse_argv (bwrap_options    *opts,
+BWRAP_API int bwrap_options_parse_argv (bwrap_options    *opts,
                               int               argc,
                               const char *const argv[],
                               char            **error);
-int bwrap_options_parse_args_fd (bwrap_options *opts,
+BWRAP_API int bwrap_options_parse_args_fd (bwrap_options *opts,
                                  int            fd,
                                  char         **error);
-int bwrap_options_set_command (bwrap_options    *opts,
+BWRAP_API int bwrap_options_set_command (bwrap_options    *opts,
                                int               argc,
                                const char *const argv[],
                                char            **error);
 
 /* Whether --help or --version was seen while parsing */
-bool bwrap_options_help_requested (const bwrap_options *opts);
-bool bwrap_options_version_requested (const bwrap_options *opts);
-bool bwrap_options_has_command (const bwrap_options *opts);
+BWRAP_API bool bwrap_options_help_requested (const bwrap_options *opts);
+BWRAP_API bool bwrap_options_version_requested (const bwrap_options *opts);
+BWRAP_API bool bwrap_options_has_command (const bwrap_options *opts);
 
 /* Namespaces and identity */
-int bwrap_options_unshare (bwrap_options *opts,
+BWRAP_API int bwrap_options_unshare (bwrap_options *opts,
                            unsigned       flags,
                            char         **error);
-int bwrap_options_set_userns_fd (bwrap_options *opts,
+BWRAP_API int bwrap_options_set_userns_fd (bwrap_options *opts,
                                  int            fd,
                                  char         **error);
-int bwrap_options_set_userns2_fd (bwrap_options *opts,
+BWRAP_API int bwrap_options_set_userns2_fd (bwrap_options *opts,
                                   int            fd,
                                   char         **error);
-int bwrap_options_set_pidns_fd (bwrap_options *opts,
+BWRAP_API int bwrap_options_set_pidns_fd (bwrap_options *opts,
                                 int            fd,
                                 char         **error);
-int bwrap_options_disable_userns (bwrap_options *opts,
+BWRAP_API int bwrap_options_disable_userns (bwrap_options *opts,
                                   char         **error);
-int bwrap_options_assert_userns_disabled (bwrap_options *opts,
+BWRAP_API int bwrap_options_assert_userns_disabled (bwrap_options *opts,
                                           char         **error);
-int bwrap_options_set_uid (bwrap_options *opts,
+BWRAP_API int bwrap_options_set_uid (bwrap_options *opts,
                            uid_t          uid,
                            char         **error);
-int bwrap_options_set_gid (bwrap_options *opts,
+BWRAP_API int bwrap_options_set_gid (bwrap_options *opts,
                            gid_t          gid,
                            char         **error);
-int bwrap_options_set_hostname (bwrap_options *opts,
+BWRAP_API int bwrap_options_set_hostname (bwrap_options *opts,
                                 const char   *hostname,
                                 char         **error);
-int bwrap_options_set_chdir (bwrap_options *opts,
+BWRAP_API int bwrap_options_set_chdir (bwrap_options *opts,
                              const char   *path,
                              char         **error);
 
 /* Environment. The operations are recorded in the order they are given
  * and applied inside the sandbox, never in the calling process. */
-int bwrap_options_clearenv (bwrap_options *opts,
+BWRAP_API int bwrap_options_clearenv (bwrap_options *opts,
                             char         **error);
-int bwrap_options_setenv (bwrap_options *opts,
+BWRAP_API int bwrap_options_setenv (bwrap_options *opts,
                           const char   *name,
                           const char   *value,
                           char         **error);
-int bwrap_options_unsetenv (bwrap_options *opts,
+BWRAP_API int bwrap_options_unsetenv (bwrap_options *opts,
                             const char   *name,
                             char         **error);
 
 /* Mounts and filesystem setup */
-int bwrap_options_bind (bwrap_options *opts,
+BWRAP_API int bwrap_options_bind (bwrap_options *opts,
                         const char   *source,
                         const char   *dest,
                         int           try,
                         char         **error);
-int bwrap_options_ro_bind (bwrap_options *opts,
+BWRAP_API int bwrap_options_ro_bind (bwrap_options *opts,
                            const char   *source,
                            const char   *dest,
                            int           try,
                            char         **error);
-int bwrap_options_dev_bind (bwrap_options *opts,
+BWRAP_API int bwrap_options_dev_bind (bwrap_options *opts,
                             const char   *source,
                             const char   *dest,
                             int           try,
                             char         **error);
-int bwrap_options_remount_ro (bwrap_options *opts,
+BWRAP_API int bwrap_options_remount_ro (bwrap_options *opts,
                               const char   *dest,
                               char         **error);
-int bwrap_options_proc (bwrap_options *opts,
+BWRAP_API int bwrap_options_proc (bwrap_options *opts,
                         const char   *dest,
                         char         **error);
-int bwrap_options_dev (bwrap_options *opts,
+BWRAP_API int bwrap_options_dev (bwrap_options *opts,
                        const char   *dest,
                        char         **error);
-int bwrap_options_tmpfs (bwrap_options *opts,
+BWRAP_API int bwrap_options_tmpfs (bwrap_options *opts,
                          const char   *dest,
                          char         **error);
-int bwrap_options_mqueue (bwrap_options *opts,
+BWRAP_API int bwrap_options_mqueue (bwrap_options *opts,
                           const char   *dest,
                           char         **error);
-int bwrap_options_dir (bwrap_options *opts,
+BWRAP_API int bwrap_options_dir (bwrap_options *opts,
                        const char   *dest,
                        char         **error);
-int bwrap_options_file (bwrap_options *opts,
+BWRAP_API int bwrap_options_file (bwrap_options *opts,
                         int            fd,
                         const char   *dest,
                         char         **error);
-int bwrap_options_bind_data (bwrap_options *opts,
+BWRAP_API int bwrap_options_bind_data (bwrap_options *opts,
                              int            fd,
                              const char   *dest,
                              char         **error);
-int bwrap_options_ro_bind_data (bwrap_options *opts,
+BWRAP_API int bwrap_options_ro_bind_data (bwrap_options *opts,
                                 int            fd,
                                 const char   *dest,
                                 char         **error);
-int bwrap_options_symlink (bwrap_options *opts,
+BWRAP_API int bwrap_options_symlink (bwrap_options *opts,
                            const char   *target,
                            const char   *dest,
                            char         **error);
-int bwrap_options_chmod (bwrap_options *opts,
+BWRAP_API int bwrap_options_chmod (bwrap_options *opts,
                          unsigned       perms,
                          const char   *path,
                          char         **error);
 /* Modifiers for the next operation that creates a file or a tmpfs */
-int bwrap_options_next_perms (bwrap_options *opts,
+BWRAP_API int bwrap_options_next_perms (bwrap_options *opts,
                               unsigned       octal_perms,
                               char         **error);
-int bwrap_options_next_size (bwrap_options *opts,
+BWRAP_API int bwrap_options_next_size (bwrap_options *opts,
                              size_t         bytes,
                              char         **error);
 
 /* Labels, capabilities and lifecycle */
-int bwrap_options_set_exec_label (bwrap_options *opts,
+BWRAP_API int bwrap_options_set_exec_label (bwrap_options *opts,
                                   const char   *label,
                                   char         **error);
-int bwrap_options_set_file_label (bwrap_options *opts,
+BWRAP_API int bwrap_options_set_file_label (bwrap_options *opts,
                                   const char   *label,
                                   char         **error);
-int bwrap_options_cap_add (bwrap_options *opts,
+BWRAP_API int bwrap_options_cap_add (bwrap_options *opts,
                            const char   *cap_name,
                            char         **error);
-int bwrap_options_cap_drop (bwrap_options *opts,
+BWRAP_API int bwrap_options_cap_drop (bwrap_options *opts,
                             const char   *cap_name,
                             char         **error);
-int bwrap_options_lock_file (bwrap_options *opts,
+BWRAP_API int bwrap_options_lock_file (bwrap_options *opts,
                              const char   *dest,
                              char         **error);
-int bwrap_options_new_session (bwrap_options *opts,
+BWRAP_API int bwrap_options_new_session (bwrap_options *opts,
                                char         **error);
-int bwrap_options_die_with_parent (bwrap_options *opts,
+BWRAP_API int bwrap_options_die_with_parent (bwrap_options *opts,
                                    char         **error);
-int bwrap_options_as_pid_1 (bwrap_options *opts,
+BWRAP_API int bwrap_options_as_pid_1 (bwrap_options *opts,
                             char         **error);
 
 /* File descriptors used to interact with the sandbox */
-int bwrap_options_set_sync_fd (bwrap_options *opts,
+BWRAP_API int bwrap_options_set_sync_fd (bwrap_options *opts,
                                int            fd,
                                char         **error);
-int bwrap_options_set_block_fd (bwrap_options *opts,
+BWRAP_API int bwrap_options_set_block_fd (bwrap_options *opts,
                                 int            fd,
                                 char         **error);
-int bwrap_options_set_userns_block_fd (bwrap_options *opts,
+BWRAP_API int bwrap_options_set_userns_block_fd (bwrap_options *opts,
                                        int            fd,
                                        char         **error);
-int bwrap_options_set_info_fd (bwrap_options *opts,
+BWRAP_API int bwrap_options_set_info_fd (bwrap_options *opts,
                                int            fd,
                                char         **error);
-int bwrap_options_set_json_status_fd (bwrap_options *opts,
+BWRAP_API int bwrap_options_set_json_status_fd (bwrap_options *opts,
                                       int            fd,
                                       char         **error);
-int bwrap_options_seccomp_fd (bwrap_options *opts,
+BWRAP_API int bwrap_options_seccomp_fd (bwrap_options *opts,
                               int            fd,
                               char         **error);
-int bwrap_options_add_seccomp_fd (bwrap_options *opts,
+BWRAP_API int bwrap_options_add_seccomp_fd (bwrap_options *opts,
                                   int            fd,
                                   char         **error);
 
@@ -260,7 +270,7 @@ int bwrap_options_add_seccomp_fd (bwrap_options *opts,
  *
  * The descriptors are not duplicated: they must stay open until the
  * sandbox has been started, and the sandbox takes them over. */
-int bwrap_options_set_rootfs_layers (bwrap_options *opts,
+BWRAP_API int bwrap_options_set_rootfs_layers (bwrap_options *opts,
                                      const int     *layer_fds,
                                      size_t          n_layers,
                                      const char     *writable_dir,
@@ -271,7 +281,7 @@ int bwrap_options_set_rootfs_layers (bwrap_options *opts,
  * SIGCHLD and returns the exit status of the sandbox. Errors are fatal
  * and terminate the process, so this must only be called from a process
  * dedicated to running the sandbox. */
-int bwrap_engine_run (bwrap_options *opts);
+BWRAP_API int bwrap_engine_run (bwrap_options *opts);
 
 /* Runs the sandbox in a process of its own, forked by this call, and
  * returns its pid immediately: the sandbox keeps running in the
@@ -279,7 +289,7 @@ int bwrap_engine_run (bwrap_options *opts);
  * the engine, so the calling process keeps its file descriptors, its
  * signal handling and its children. The options object must stay alive
  * until the sandbox has been reaped with bwrap_wait(). */
-int bwrap_spawn (bwrap_options *opts,
+BWRAP_API int bwrap_spawn (bwrap_options *opts,
                  pid_t         *pid,
                  char         **error);
 
@@ -294,7 +304,7 @@ int bwrap_spawn (bwrap_options *opts,
  * started from a worker thread would die with that thread; a descriptor
  * belongs to the process, not to a thread. The descriptor is not inherited
  * by the sandbox itself, and the sandbox still dies with its supervisor. */
-int bwrap_spawn_with_liveness (bwrap_options *opts,
+BWRAP_API int bwrap_spawn_with_liveness (bwrap_options *opts,
                                int            liveness_fd,
                                pid_t         *pid,
                                char         **error);
@@ -302,7 +312,7 @@ int bwrap_spawn_with_liveness (bwrap_options *opts,
 /* Waits for a sandbox started with bwrap_spawn() and stores its exit
  * status in *exit_status (128 + signal number if it was killed).
  * Returns 0, or -1 if the sandbox could not be waited for. */
-int bwrap_wait (pid_t pid,
+BWRAP_API int bwrap_wait (pid_t pid,
                 int  *exit_status);
 
 #ifdef __cplusplus
