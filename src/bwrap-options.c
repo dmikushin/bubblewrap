@@ -597,6 +597,11 @@ bwrap_options_set_base_env (bwrap_options     *opts,
   EnvOp *tail = NULL;
   size_t i;
 
+  if (opts->base_env_set)
+    return set_error (error, "the base environment was already set");
+
+  opts->base_env_set = true;
+
   /* The entries go in front of everything already recorded, so that the
    * operations of the command line are applied after them. */
   for (i = 0; i <= n_entries; i++)
@@ -1907,12 +1912,18 @@ parse_args_recurse (bwrap_options  *opts,
               if (handled > 0 || consumed < 0 || consumed > argc - 1)
                 return set_error (error, "Unknown option %s", arg);
 
-              argv += 1 + consumed;
-              argc -= 1 + consumed;
-              continue;
+              /* Leave the option itself at argv[0] so that the common
+               * tail advances past it and runs the --perms and --size
+               * checks: an option of the embedder is not a modifier, and a
+               * --perms or --size in front of it must be reported rather
+               * than silently carried over to the next operation. */
+              argv += consumed;
+              argc -= consumed;
             }
-
-          return set_error (error, "Unknown option %s", arg);
+          else
+            {
+              return set_error (error, "Unknown option %s", arg);
+            }
         }
       else
         {

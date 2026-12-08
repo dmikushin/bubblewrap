@@ -55,7 +55,10 @@ docker_option (const char        *option,
     {
       if (n_args < 1)
         {
-          *error = xasprintf ("%s takes an argument", option);
+          /* The caller of the parser may pass no error pointer. */
+          if (error != NULL)
+            *error = xasprintf ("%s takes an argument", option);
+
           return -1;
         }
 
@@ -76,9 +79,29 @@ docker_option (const char        *option,
     return 1; /* not ours: the parser reports it as unknown */
 
   if (strncmp (option, "--docker-image", 14) == 0)
-    docker->image = value;
+    {
+      if (docker->image != NULL)
+        {
+          if (error != NULL)
+            *error = xasprintf ("--docker-image may be given only once");
+
+          return -1;
+        }
+
+      docker->image = value;
+    }
   else
-    docker->writable = value;
+    {
+      if (docker->writable != NULL)
+        {
+          if (error != NULL)
+            *error = xasprintf ("--docker-writable may be given only once");
+
+          return -1;
+        }
+
+      docker->writable = value;
+    }
 
   return 0;
 }

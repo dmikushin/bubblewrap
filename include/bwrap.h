@@ -125,7 +125,8 @@ BWRAP_API int bwrap_options_set_unknown_option_handler (bwrap_options          *
 
 /* Records environment entries - each "NAME=value" - that are applied before
  * everything the command line records, so that --setenv, --unsetenv and
- * --clearenv still win over them. The environment is cleared first. */
+ * --clearenv still win over them. The environment is cleared first. May be
+ * called once per options object; a second call is an error. */
 BWRAP_API int bwrap_options_set_base_env (bwrap_options     *opts,
                                           const char *const *entries,
                                           size_t             n_entries,

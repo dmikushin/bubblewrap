@@ -181,6 +181,9 @@ struct bwrap_options
   bwrap_unknown_option_fn unknown_option_handler;
   void                   *unknown_option_user_data;
 
+  /* bwrap_options_set_base_env() may be called once per options object. */
+  bool base_env_set;
+
   bool help_requested;
   bool version_requested;
 

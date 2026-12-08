@@ -670,8 +670,11 @@ docker_capture (const char *const *argv,
   while (waitpid (child, &status, 0) == -1 && errno == EINTR)
     ;
 
+  if (WIFEXITED (status) && WEXITSTATUS (status) == 127)
+    return set_error (error, "docker was not found in PATH");
+
   if (!WIFEXITED (status) || WEXITSTATUS (status) != 0)
-    return set_error (error, "docker %s failed", argv[1]);
+    return set_error (error, "docker %s failed", argv[3]);
 
   *output = buffer;
   buffer = NULL;
@@ -746,7 +749,9 @@ json_string (const char **cursor)
   return out;
 }
 
-/* The environment of the image, as the daemon reports it for its Config. */
+/* The environment of the image, as the daemon reports it for its Config.
+ * The same socket as the layers is used: a docker context of the user must
+ * not make the environment come from another daemon. */
 static int
 image_env (const char  *reference,
            char       ***env_out,
@@ -754,15 +759,23 @@ image_env (const char  *reference,
            char       **error)
 {
   const char *argv[] = {
-    "docker", "image", "inspect", "--format", "{{json .Config.Env}}", NULL, NULL
+    "docker", "--host", NULL, "image", "inspect",
+    "--format", "{{json .Config.Env}}", NULL, NULL
   };
+  cleanup_free char *host = NULL;
   cleanup_free char *answer = NULL;
+  const char *socket_path = NULL;
   const char *cursor;
   char **env = NULL;
   size_t n = 0;
   size_t capacity = 0;
 
-  argv[5] = reference;
+  if (docker_socket_path (&socket_path, error) != 0)
+    return -1;
+
+  host = strconcat ("unix://", socket_path);
+  argv[2] = host;
+  argv[7] = reference;
 
   if (docker_capture (argv, &answer, error) != 0)
     return -1;
@@ -829,6 +842,12 @@ bwrap_docker_apply_image_env (const char    *reference,
                       "Docker images cannot be used when bwrap runs with elevated "
                       "privileges (it is installed setuid)");
 
+  /* The same checks the resolver makes, so that a missing daemon, a socket
+   * this user cannot use and an image that is not present are each named
+   * as what they are, and not as a failed docker command. */
+  if (check_docker (reference, error) != 0)
+    return -1;
+
   if (image_env (reference, &env, &n, error) != 0)
     return -1;
 
@@ -879,6 +898,7 @@ bwrap_docker_resolve_layers (const char *reference,
   size_t n_diff_ids = 0;
   cleanup_free char *socket_dir = NULL;
   cleanup_free char *socket_path = NULL;
+  cleanup_free char *host_argument = NULL;
   cleanup_free char *mount_snapshotter = NULL;
   cleanup_free char *mount_socket = NULL;
   cleanup_free char *mount_broker = NULL;
@@ -916,6 +936,15 @@ bwrap_docker_resolve_layers (const char *reference,
 
   if (check_docker (reference, error) != 0)
     return -1;
+
+  {
+    const char *daemon_socket = NULL;
+
+    if (docker_socket_path (&daemon_socket, error) != 0)
+      return -1;
+
+    host_argument = strconcat ("unix://", daemon_socket);
+  }
 
   if (image_diff_ids (reference, &diff_ids, &n_diff_ids, error) != 0)
     return -1;
@@ -965,7 +994,8 @@ bwrap_docker_resolve_layers (const char *reference,
   if (child == 0)
     {
       static const char *const fixed_arguments[] = {
-        "docker", "run", "--rm", "--cap-add", "SYS_ADMIN",
+        "docker", "--host", NULL /* the socket we validated */,
+        "run", "--rm", "--cap-add", "SYS_ADMIN",
         /* The image may set a USER of its own, and the broker has to read a
          * root-only directory. */
         "--user", "0:0",
@@ -985,10 +1015,11 @@ bwrap_docker_resolve_layers (const char *reference,
       for (i = 0; i < n_fixed; i++)
         argv[i] = (char *) fixed_arguments[i];
 
-      argv[10] = mount_snapshotter;
-      argv[12] = mount_socket;
-      argv[14] = mount_broker;
-      argv[15] = (char *) reference;
+      argv[2] = host_argument;
+      argv[12] = mount_snapshotter;
+      argv[14] = mount_socket;
+      argv[16] = mount_broker;
+      argv[17] = (char *) reference;
 
       for (i = 0; i < n_diff_ids; i++)
         {
