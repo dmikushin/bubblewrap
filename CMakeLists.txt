@@ -349,6 +349,22 @@ if(BWRAP_TESTS)
     set_tests_properties(test_libbwrap.py PROPERTIES
       ENVIRONMENT "PYTHONPATH=$<TARGET_FILE_DIR:bwrap_python>")
 
+    # The examples are run against the module that was just built, so they
+    # cannot rot.
+    set(example_scripts
+      01_background_command.py
+      02_script_in_workspace.py
+      03_offline_build.py
+      04_interactive_ssh.py
+      05_command_line_options.py
+    )
+    foreach(example IN LISTS example_scripts)
+      add_test(NAME example/${example}
+        COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/examples/${example})
+      set_tests_properties(example/${example} PROPERTIES
+        ENVIRONMENT "PYTHONPATH=$<TARGET_FILE_DIR:bwrap_python>")
+    endforeach()
+
     if(TARGET bwrap_ssh_init)
       add_test(NAME test_libbwrap_interactive.py
         COMMAND ${Python3_EXECUTABLE}

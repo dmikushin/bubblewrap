@@ -1270,19 +1270,39 @@ static PyTypeObject SandboxType = {
 /* module functions                                                    */
 /* ------------------------------------------------------------------ */
 
-/* The default sandbox: the host file system read-only, with a writable
- * /tmp, /proc and /dev, which is what a background script needs. */
+/* The default sandbox: the directories of the host system a program needs
+ * to run, read-only, with a private /tmp, /proc and /dev. The root of the
+ * sandbox is otherwise empty.
+ *
+ * Binding the whole host root read-only would drag in whatever is mounted
+ * under it, and remounting a submount that is being changed at that moment
+ * (an overlayfs upper directory, say) fails with EINVAL, which makes the
+ * sandbox fail to start. Binding the directories one by one keeps the
+ * sandbox independent of what else happens on the host. */
 static PyObject *
 default_options (void)
 {
+  static const char *const host_directories[] = {
+    "/usr", "/bin", "/sbin", "/lib", "/lib64", "/etc"
+  };
   bwrap_options *opts = bwrap_options_new ();
   char *error = NULL;
   PyObject *result;
+  size_t i;
+  int failed = 0;
 
   if (opts == NULL)
     return PyErr_NoMemory ();
 
-  if (bwrap_options_ro_bind (opts, "/", "/", 0, &error) != 0 ||
+  for (i = 0; i < sizeof (host_directories) / sizeof (host_directories[0]); i++)
+    if (bwrap_options_ro_bind (opts, host_directories[i], host_directories[i],
+                               1, &error) != 0)
+      {
+        failed = 1;
+        break;
+      }
+
+  if (failed ||
       bwrap_options_tmpfs (opts, "/tmp", &error) != 0 ||
       bwrap_options_proc (opts, "/proc", &error) != 0 ||
       bwrap_options_dev (opts, "/dev", &error) != 0)

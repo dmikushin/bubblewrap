@@ -72,12 +72,28 @@ now (void)
 static bwrap_options *
 minimal_sandbox (char **error)
 {
+  /* The host directories a program needs, read-only, on an otherwise
+   * empty root. Binding the whole host root would pull in whatever is
+   * mounted under it, and a submount that changes while it is being
+   * remounted read-only makes the sandbox fail to start. */
+  static const char *const host_directories[] = {
+    "/usr", "/bin", "/sbin", "/lib", "/lib64", "/etc"
+  };
   bwrap_options *opts = bwrap_options_new ();
+  size_t i;
 
   if (opts == NULL)
     return NULL;
 
-  if (bwrap_options_ro_bind (opts, "/", "/", 0, error) != 0 ||
+  for (i = 0; i < sizeof (host_directories) / sizeof (host_directories[0]); i++)
+    if (bwrap_options_ro_bind (opts, host_directories[i], host_directories[i],
+                               1, error) != 0)
+      {
+        bwrap_options_free (opts);
+        return NULL;
+      }
+
+  if (bwrap_options_dir (opts, "/var/tmp", error) != 0 ||
       bwrap_options_tmpfs (opts, "/tmp", error) != 0 ||
       bwrap_options_proc (opts, "/proc", error) != 0 ||
       bwrap_options_dev (opts, "/dev", error) != 0)
