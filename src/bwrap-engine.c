@@ -1399,7 +1399,7 @@ read_priv_sec_op (int          read_socket,
     die_with_error ("Can't read from unprivileged helper");
 
   if (rec_len == 0)
-    exit (1); /* Privileged helper died and printed error, so exit silently */
+    _exit (1); /* Privileged helper died and printed error, so exit silently */
 
   if ((size_t)rec_len < sizeof (PrivSepOp))
     die ("Invalid size %zd from unprivileged helper", rec_len);
@@ -1637,7 +1637,8 @@ bwrap_engine_run (bwrap_options *options)
   if (!bwrap_options_has_command (opts))
     {
       bwrap_print_usage (stderr, opts->program_name);
-      exit (EXIT_FAILURE);
+      fflush (stderr);
+      _exit (EXIT_FAILURE);
     }
 
   __debug__ (("Creating root mount point\n"));
@@ -1992,7 +1993,7 @@ bwrap_engine_run (bwrap_options *options)
           drop_privs (FALSE, TRUE);
           close (privsep_sockets[0]);
           setup_newroot (opts->opt_unshare_pid, privsep_sockets[1]);
-          exit (0);
+          _exit (0);
         }
       else
         {

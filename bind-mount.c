@@ -574,5 +574,6 @@ die_with_bind_result (bind_mount_result res,
     fprintf (stderr, ": %s", strerror (saved_errno));
 
   fprintf (stderr, "\n");
-  exit (1);
+  fflush (stderr);
+  _exit (1);
 }

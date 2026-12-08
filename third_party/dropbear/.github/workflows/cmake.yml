@@ -1,0 +1,24 @@
+# CMake build of dropbear, dbclient, dropbearkey, dropbearconvert and the
+# embeddable libdropbear_server.a static library.
+name: CMake
+on:
+  pull_request:
+  workflow_dispatch:
+  push:
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install build dependencies
+        run: |
+          sudo apt-get -y update
+          sudo apt-get -q -y install cmake ninja-build zlib1g-dev libcrypt-dev
+      - name: Configure
+        run: cmake -S . -B _build -G Ninja -DCMAKE_BUILD_TYPE=RelWithDebInfo
+      - name: Build
+        run: cmake --build _build
+      - name: Install to a staging directory
+        run: |
+          DESTDIR="$PWD/DESTDIR" cmake --install _build
+          ( cd DESTDIR && find -ls )

@@ -56,15 +56,13 @@ done
 if dpkg-vendor --derives-from Debian; then
     apt-get -y update
     apt-get -q -y install \
-        autoconf \
-        automake \
         build-essential \
+        cmake \
         docbook-xml \
         docbook-xsl \
         libcap-dev \
         libselinux1-dev \
-        libtool \
-        meson \
+        ninja-build \
         pkg-config \
         python3 \
         xsltproc \
@@ -81,19 +79,16 @@ if command -v yum; then
     yum -y install \
         'pkgconfig(libselinux)' \
         /usr/bin/eu-readelf \
-        autoconf \
-        automake \
+        cmake \
         docbook-style-xsl \
         gcc \
         git \
         libasan \
         libcap-devel \
-        libtool \
         libtsan \
         libubsan \
         libxslt \
-        make \
-        meson \
+        ninja-build \
         redhat-rpm-config \
         rsync \
         ${NULL+}

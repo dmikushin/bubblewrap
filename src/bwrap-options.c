@@ -55,7 +55,7 @@
                            BWRAP_UNSHARE_PID | BWRAP_UNSHARE_IPC | \
                            BWRAP_UNSHARE_NET | BWRAP_UNSHARE_UTS | \
                            BWRAP_UNSHARE_CGROUP | BWRAP_UNSHARE_CGROUP_TRY | \
-                           BWRAP_SHARE_NET)
+                           BWRAP_SHARE_NET | BWRAP_UNSHARE_ALL)
 
 static int
 set_error (char       **error,
@@ -1853,4 +1853,42 @@ bwrap_options_parse_argv (bwrap_options    *opts,
     return 0;
 
   return bwrap_options_set_command (opts, argc, (const char *const *) argvp, error);
+}
+
+static void
+collect_fd (int    *fds,
+            size_t  max_fds,
+            size_t *n_fds,
+            int     fd)
+{
+  if (fd >= 0 && *n_fds < max_fds)
+    fds[(*n_fds)++] = fd;
+}
+
+void
+bwrap_options_collect_fds (const bwrap_options *opts,
+                           int                 *fds,
+                           size_t               max_fds,
+                           size_t              *n_fds)
+{
+  const SetupOp *op;
+  size_t i;
+
+  *n_fds = 0;
+
+  collect_fd (fds, max_fds, n_fds, opts->opt_userns_fd);
+  collect_fd (fds, max_fds, n_fds, opts->opt_userns2_fd);
+  collect_fd (fds, max_fds, n_fds, opts->opt_pidns_fd);
+  collect_fd (fds, max_fds, n_fds, opts->opt_sync_fd);
+  collect_fd (fds, max_fds, n_fds, opts->opt_block_fd);
+  collect_fd (fds, max_fds, n_fds, opts->opt_userns_block_fd);
+  collect_fd (fds, max_fds, n_fds, opts->opt_info_fd);
+  collect_fd (fds, max_fds, n_fds, opts->opt_json_status_fd);
+  collect_fd (fds, max_fds, n_fds, opts->opt_seccomp_fd);
+
+  for (i = 0; i < opts->n_add_seccomp_fds; i++)
+    collect_fd (fds, max_fds, n_fds, opts->add_seccomp_fds[i]);
+
+  for (op = opts->ops; op != NULL; op = op->next)
+    collect_fd (fds, max_fds, n_fds, op->fd);
 }

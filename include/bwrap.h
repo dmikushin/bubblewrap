@@ -47,7 +47,8 @@ typedef void (*bwrap_warn_fn) (const char *message,
 
 /* Flags for bwrap_options_unshare(). BWRAP_UNSHARE_ALL is equivalent to
  * --unshare-all: the "try" variants of user and cgroup, plus ipc, pid,
- * uts and net. */
+ * uts and net. It is a flag of its own, not a mask of the others, so that
+ * asking for one namespace never asks for the rest. */
 enum {
   BWRAP_UNSHARE_USER       = 1 << 0,
   BWRAP_UNSHARE_USER_TRY   = 1 << 1,
@@ -57,11 +58,10 @@ enum {
   BWRAP_UNSHARE_UTS        = 1 << 5,
   BWRAP_UNSHARE_CGROUP     = 1 << 6,
   BWRAP_UNSHARE_CGROUP_TRY = 1 << 7,
-  BWRAP_UNSHARE_ALL        = (1 << 1) | (1 << 2) | (1 << 3) | (1 << 4) |
-                             (1 << 5) | (1 << 7),
   /* Keeps the network namespace; only meaningful together with
    * BWRAP_UNSHARE_ALL. */
   BWRAP_SHARE_NET          = 1 << 8,
+  BWRAP_UNSHARE_ALL        = 1 << 9,
 };
 
 /* Lifetime */
@@ -255,6 +255,22 @@ int bwrap_options_add_seccomp_fd (bwrap_options *opts,
  * and terminate the process, so this must only be called from a process
  * dedicated to running the sandbox. */
 int bwrap_engine_run (bwrap_options *opts);
+
+/* Runs the sandbox in a process of its own, forked by this call, and
+ * returns its pid immediately: the sandbox keeps running in the
+ * background. The forked process is a supervisor whose only job is to run
+ * the engine, so the calling process keeps its file descriptors, its
+ * signal handling and its children. The options object must stay alive
+ * until the sandbox has been reaped with bwrap_wait(). */
+int bwrap_spawn (bwrap_options *opts,
+                 pid_t         *pid,
+                 char         **error);
+
+/* Waits for a sandbox started with bwrap_spawn() and stores its exit
+ * status in *exit_status (128 + signal number if it was killed).
+ * Returns 0, or -1 if the sandbox could not be waited for. */
+int bwrap_wait (pid_t pid,
+                int  *exit_status);
 
 #ifdef __cplusplus
 }

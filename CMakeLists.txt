@@ -137,6 +137,15 @@ add_executable(bwrap cli/main.c)
 target_link_libraries(bwrap PRIVATE bwrap_static)
 install(TARGETS bwrap RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR})
 
+# The library and its public header, for embedders that link libbwrap
+# themselves. The Python extension is not installed: it is built and used
+# from the build tree.
+install(TARGETS bwrap_static bwrap_shared
+  ARCHIVE DESTINATION ${CMAKE_INSTALL_LIBDIR}
+  LIBRARY DESTINATION ${CMAKE_INSTALL_LIBDIR}
+)
+install(FILES include/bwrap.h DESTINATION ${CMAKE_INSTALL_INCLUDEDIR})
+
 # The man page is built from DocBook XML, which needs the Docbook XSL
 # stylesheets to be resolvable by xsltproc.
 set(DOCBOOK_XSL
@@ -229,6 +238,34 @@ if(BWRAP_ZSH_COMPLETION)
   install(FILES completions/zsh/_bwrap DESTINATION ${BWRAP_ZSH_COMPLETION_DIR})
 endif()
 
+option(BWRAP_SSH
+  "Build the interactive sandbox support: an init process with the vendored Dropbear SSH server linked in"
+  ON)
+if(BWRAP_SSH)
+  # The vendored Dropbear defaults the build type for the whole project when
+  # none is given; make that default ours explicitly instead of inheriting it
+  # as a side effect of adding the subdirectory.
+  if(NOT CMAKE_BUILD_TYPE AND NOT CMAKE_CONFIGURATION_TYPES)
+    set(CMAKE_BUILD_TYPE RelWithDebInfo CACHE STRING "Build type" FORCE)
+  endif()
+
+  # The vendored Dropbear has its own install rules; EXCLUDE_FROM_ALL keeps
+  # them out of our install, and we install only what an interactive sandbox
+  # needs at runtime.
+  add_subdirectory(third_party/dropbear EXCLUDE_FROM_ALL)
+
+  # The init process of an interactive sandbox: pid 1 inside it, and the SSH
+  # server is linked into it rather than started as a daemon next to it.
+  add_executable(bwrap_ssh_init src/ssh-init.c)
+  set_target_properties(bwrap_ssh_init PROPERTIES OUTPUT_NAME bwrap-ssh-init)
+  target_link_libraries(bwrap_ssh_init PRIVATE dropbear_server)
+  # dropbearkey generates the host key of every sandbox at runtime.
+  add_dependencies(bwrap_ssh_init dropbearkey)
+
+  install(TARGETS bwrap_ssh_init dropbearkey
+    RUNTIME DESTINATION ${CMAKE_INSTALL_LIBEXECDIR}/bwrap)
+endif()
+
 option(BWRAP_PYTHON_MODULE "Build the Python extension module" ON)
 find_package(Python3 COMPONENTS Interpreter Development.Module)
 if(BWRAP_PYTHON_MODULE AND Python3_Interpreter_FOUND AND Python3_Development.Module_FOUND)
@@ -240,6 +277,16 @@ if(BWRAP_PYTHON_MODULE AND Python3_Interpreter_FOUND AND Python3_Development.Mod
     LIBRARY_OUTPUT_DIRECTORY ${CMAKE_CURRENT_BINARY_DIR}/python
   )
   target_link_libraries(bwrap_python PRIVATE bwrap_shared Python3::Module)
+  if(TARGET bwrap_ssh_init)
+    # interactive() disappears from the module when the SSH support is off.
+    target_compile_definitions(bwrap_python PRIVATE
+      BWRAP_HAVE_SSH=1
+      BWRAP_SSH_INIT_BUILD_PATH="$<TARGET_FILE:bwrap_ssh_init>"
+      BWRAP_DROPBEARKEY_BUILD_PATH="$<TARGET_FILE:dropbearkey>"
+      BWRAP_SSH_INIT_INSTALL_PATH="${CMAKE_INSTALL_FULL_LIBEXECDIR}/bwrap/bwrap-ssh-init"
+      BWRAP_DROPBEARKEY_INSTALL_PATH="${CMAKE_INSTALL_FULL_LIBEXECDIR}/bwrap/dropbearkey"
+    )
+  endif()
 elseif(BWRAP_PYTHON_MODULE)
   message(STATUS "Python development files not found, the Python module is disabled")
 endif()
@@ -301,6 +348,14 @@ if(BWRAP_TESTS)
       COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_libbwrap.py)
     set_tests_properties(test_libbwrap.py PROPERTIES
       ENVIRONMENT "PYTHONPATH=$<TARGET_FILE_DIR:bwrap_python>")
+
+    if(TARGET bwrap_ssh_init)
+      add_test(NAME test_libbwrap_interactive.py
+        COMMAND ${Python3_EXECUTABLE}
+          ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_libbwrap_interactive.py)
+      set_tests_properties(test_libbwrap_interactive.py PROPERTIES
+        ENVIRONMENT "PYTHONPATH=$<TARGET_FILE_DIR:bwrap_python>")
+    endif()
   endif()
 endif()
 

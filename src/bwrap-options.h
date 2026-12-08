@@ -187,4 +187,12 @@ void bwrap_options_warn (bwrap_options *opts,
                          const char   *format,
                          ...) __attribute__ ((format (printf, 2, 3)));
 
+/* Collects every file descriptor recorded in opts: the option fds and the
+ * fds of the operations that create files from an fd. fds must have room
+ * for max_fds entries; *n_fds is set to the number collected. */
+void bwrap_options_collect_fds (const bwrap_options *opts,
+                                int                 *fds,
+                                size_t               max_fds,
+                                size_t              *n_fds);
+
 #endif /* BWRAP_OPTIONS_H */

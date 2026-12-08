@@ -66,7 +66,8 @@ die_with_error (const char *format, ...)
 
   fprintf (stderr, ": %s\n", strerror (errsv));
 
-  exit (1);
+  fflush (stderr);
+  _exit (1);
 }
 
 void
@@ -78,7 +79,8 @@ die (const char *format, ...)
   warnv (format, args);
   va_end (args);
 
-  exit (1);
+  fflush (stderr);
+  _exit (1);
 }
 
 int
@@ -108,7 +110,8 @@ void
 die_oom (void)
 {
   fputs ("Out of memory\n", stderr);
-  exit (1);
+  fflush (stderr);
+  _exit (1);
 }
 
 /* Fork, return in child, exiting the previous parent */
@@ -121,7 +124,7 @@ fork_intermediate_child (void)
 
   /* Parent is an process not needed */
   if (pid != 0)
-    exit (0);
+    _exit (0);
 }
 
 void *

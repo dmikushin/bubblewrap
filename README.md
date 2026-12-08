@@ -89,22 +89,12 @@ Installation
 bubblewrap is available in the package repositories of the most Linux distributions
 and can be installed from there.
 
-If you need to build bubblewrap from source, you can do this with meson or autotools.
-
-meson:
+If you need to build bubblewrap from source, you can do this with CMake:
 
 ```
-meson _builddir
-meson compile -C _builddir
-meson install -C _builddir
-```
-
-autotools:
-
-```
-./autogen.sh
-make
-sudo make install
+cmake -S . -B _builddir
+cmake --build _builddir
+sudo cmake --install _builddir
 ```
 
 Usage

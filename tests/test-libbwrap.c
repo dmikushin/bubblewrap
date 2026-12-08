@@ -1,0 +1,356 @@
+/* Tests for the libbwrap embedding API
+ * Copyright (C) 2016 Alexander Larsson
+ * SPDX-License-Identifier: LGPL-2.0-or-later
+ *
+ * This program is free software; you can redistribute it and/or
+ * modify it under the terms of the GNU Lesser General Public
+ * License as published by the Free Software Foundation; either
+ * version 2 of the License, or (at your option) any later version.
+ *
+ * This program is distributed in the hope that it will be useful,
+ * but WITHOUT ANY WARRANTY; without even the implied warranty of
+ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the GNU
+ * General Public License for more details.
+ *
+ * You should have received a copy of the GNU General Public License
+ * along with this program. If not, see <http://www.gnu.org/licenses/>.
+ */
+
+/* These tests cover what the embedding API promises and the command line
+ * tool cannot show: that building a sandbox never terminates or disturbs
+ * the calling process, and that bwrap_spawn() hands back a sandbox running
+ * in the background. */
+
+#include <errno.h>
+#include <fcntl.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/stat.h>
+#include <time.h>
+#include <unistd.h>
+
+#include "bwrap.h"
+
+static int failures = 0;
+static int checks = 0;
+static char tmpdir[] = "/var/tmp/bwrap-libtest.XXXXXX";
+static char atexit_marker[sizeof (tmpdir) + 32];
+static char parent_only[sizeof (tmpdir) + 32];
+static char fd_listing[sizeof (tmpdir) + 32];
+
+static void
+check (bool        condition,
+       const char *what)
+{
+  checks++;
+  printf ("%s - %s\n", condition ? "ok" : "not ok", what);
+  if (!condition)
+    failures++;
+}
+
+/* Runs in the supervisor process too if that process is careless enough to
+ * return into the C runtime instead of calling _exit(). */
+static void
+mark_atexit (void)
+{
+  int fd = open (atexit_marker, O_CREAT | O_WRONLY, 0600);
+
+  if (fd >= 0)
+    close (fd);
+}
+
+static double
+now (void)
+{
+  struct timespec ts;
+
+  clock_gettime (CLOCK_MONOTONIC, &ts);
+  return (double) ts.tv_sec + (double) ts.tv_nsec / 1e9;
+}
+
+static bwrap_options *
+minimal_sandbox (char **error)
+{
+  bwrap_options *opts = bwrap_options_new ();
+
+  if (opts == NULL)
+    return NULL;
+
+  if (bwrap_options_ro_bind (opts, "/", "/", 0, error) != 0 ||
+      bwrap_options_tmpfs (opts, "/tmp", error) != 0 ||
+      bwrap_options_proc (opts, "/proc", error) != 0 ||
+      bwrap_options_dev (opts, "/dev", error) != 0)
+    {
+      bwrap_options_free (opts);
+      return NULL;
+    }
+
+  return opts;
+}
+
+static void
+test_parse_errors_are_returned (void)
+{
+  const char *argv[] = { "--no-such-option" };
+  bwrap_options *opts = bwrap_options_new ();
+  char *error = NULL;
+
+  check (bwrap_options_parse_argv (opts, 1, argv, &error) == -1,
+         "an unknown option is reported as an error");
+  check (error != NULL && strstr (error, "--no-such-option") != NULL,
+         "the error names the offending option");
+  free (error);
+  bwrap_options_free (opts);
+
+  opts = bwrap_options_new ();
+  error = NULL;
+  {
+    const char *bad_size[] = { "--size", "1024", "--ro-bind", "/", "/", "true" };
+    const char *bad_perms[] = { "--perms", "0700", "--ro-bind", "/", "/", "true" };
+
+    check (bwrap_options_parse_argv (opts, 6, bad_size, &error) == -1,
+           "--size in front of an option that has no size is reported");
+    free (error);
+    error = NULL;
+    bwrap_options_free (opts);
+    opts = bwrap_options_new ();
+
+    check (bwrap_options_parse_argv (opts, 6, bad_perms, &error) == -1,
+           "--perms in front of an option that creates no file is reported");
+  }
+  free (error);
+  bwrap_options_free (opts);
+}
+
+static void
+test_parsing_leaves_the_caller_alone (void)
+{
+  const char *argv[] = { "--clearenv", "--setenv", "A", "B", "true" };
+  bwrap_options *opts = bwrap_options_new ();
+  char *error = NULL;
+
+  setenv ("BWRAP_LIBTEST_MARKER", "keep", 1);
+
+  check (bwrap_options_parse_argv (opts, 5, argv, &error) == 0,
+         "a valid command line is accepted");
+  check (getenv ("BWRAP_LIBTEST_MARKER") != NULL &&
+         strcmp (getenv ("BWRAP_LIBTEST_MARKER"), "keep") == 0,
+         "--clearenv does not touch the environment of the caller");
+  check (getenv ("A") == NULL,
+         "--setenv does not touch the environment of the caller");
+  check (bwrap_options_has_command (opts),
+         "the command to run is recorded");
+
+  free (error);
+  bwrap_options_free (opts);
+}
+
+static void
+test_spawn_does_not_wait (void)
+{
+  const char *command[] = { "/bin/sh", "-c", "sleep 1; exit 3" };
+  bwrap_options *opts;
+  char *error = NULL;
+  pid_t pid = -1;
+  int status = -1;
+  double started, elapsed;
+
+  opts = minimal_sandbox (&error);
+  if (opts == NULL)
+    {
+      printf ("not ok - could not build the sandbox: %s\n", error ? error : "?");
+      failures++;
+      free (error);
+      return;
+    }
+
+  if (bwrap_options_set_command (opts, 3, command, &error) != 0)
+    {
+      printf ("not ok - could not set the command: %s\n", error ? error : "?");
+      failures++;
+      free (error);
+      bwrap_options_free (opts);
+      return;
+    }
+
+  started = now ();
+  check (bwrap_spawn (opts, &pid, &error) == 0, "the sandbox is spawned");
+  elapsed = now () - started;
+  check (elapsed < 0.5,
+         "bwrap_spawn() returns while the sandbox is still running");
+
+  check (bwrap_wait (pid, &status) == 0, "the sandbox can be waited for");
+  check (status == 3, "the exit status of the sandbox is reported");
+
+  free (error);
+  bwrap_options_free (opts);
+}
+
+static void
+test_sandbox_is_isolated_from_the_caller (void)
+{
+  const char *command[] = {
+    "/bin/sh", "-c",
+    "readlink /proc/self/fd/* > /var/tmp/fds.txt 2>/dev/null; exit 0"
+  };
+  bwrap_options *opts;
+  char *error = NULL;
+  pid_t pid = -1;
+  int status = -1;
+  int leaked = 0;
+  int parent_fd;
+  FILE *listing;
+  char line[4096];
+  char resolved[4096];
+
+  parent_fd = open (parent_only, O_CREAT | O_RDWR, 0600);
+  check (parent_fd >= 0, "the caller holds a file descriptor of its own");
+  if (parent_fd < 0)
+    return;
+
+  opts = minimal_sandbox (&error);
+  if (opts == NULL ||
+      bwrap_options_bind (opts, tmpdir, "/var/tmp", 0, &error) != 0 ||
+      bwrap_options_set_command (opts, 3, command, &error) != 0 ||
+      bwrap_spawn (opts, &pid, &error) != 0 ||
+      bwrap_wait (pid, &status) != 0)
+    {
+      printf ("not ok - could not run the sandbox: %s\n", error ? error : "?");
+      failures++;
+      free (error);
+      bwrap_options_free (opts);
+      close (parent_fd);
+      return;
+    }
+
+  check (status == 0, "the sandbox ran");
+
+  if (realpath (parent_only, resolved) == NULL)
+    strcpy (resolved, parent_only);
+
+  listing = fopen (fd_listing, "r");
+  check (listing != NULL, "the sandbox could write to the shared directory");
+  if (listing != NULL)
+    {
+      while (fgets (line, sizeof (line), listing) != NULL)
+        {
+          line[strcspn (line, "\n")] = 0;
+          if (strcmp (line, resolved) == 0)
+            leaked = 1;
+        }
+      fclose (listing);
+    }
+
+  check (!leaked,
+         "a file descriptor of the caller does not leak into the sandbox");
+  check (access (atexit_marker, F_OK) != 0,
+         "the supervisor never runs the atexit handlers of the caller");
+
+  close (parent_fd);
+  free (error);
+  bwrap_options_free (opts);
+}
+
+
+/* Runs a sandbox with the given unshare flags and reports whether it ended
+ * up in the network namespace of the caller. Asking for one namespace must
+ * never silently ask for the others. */
+static bool
+sandbox_shares_our_netns (unsigned flags)
+{
+  const char *command[] = {
+    "/bin/sh", "-c",
+    "readlink /proc/self/ns/net > /var/tmp/netns.txt 2>/dev/null; exit 0"
+  };
+  char netns_file[sizeof (tmpdir) + 32];
+  char ours[64] = { 0 };
+  char theirs[64] = { 0 };
+  bwrap_options *opts;
+  char *error = NULL;
+  pid_t pid = -1;
+  int status = -1;
+  FILE *f;
+  bool same = false;
+
+  snprintf (netns_file, sizeof (netns_file), "%s/netns.txt", tmpdir);
+
+  opts = minimal_sandbox (&error);
+  if (opts == NULL ||
+      bwrap_options_unshare (opts, flags, &error) != 0 ||
+      bwrap_options_bind (opts, tmpdir, "/var/tmp", 0, &error) != 0 ||
+      bwrap_options_set_command (opts, 3, command, &error) != 0 ||
+      bwrap_spawn (opts, &pid, &error) != 0 ||
+      bwrap_wait (pid, &status) != 0)
+    {
+      printf ("not ok - could not run the sandbox: %s\n", error ? error : "?");
+      failures++;
+      free (error);
+      bwrap_options_free (opts);
+      return false;
+    }
+
+  if (readlink ("/proc/self/ns/net", ours, sizeof (ours) - 1) < 0)
+    ours[0] = 0;
+
+  f = fopen (netns_file, "r");
+  if (f != NULL)
+    {
+      if (fgets (theirs, sizeof (theirs), f) != NULL)
+        theirs[strcspn (theirs, "\n")] = 0;
+      fclose (f);
+    }
+
+  same = ours[0] != 0 && strcmp (ours, theirs) == 0;
+
+  free (error);
+  bwrap_options_free (opts);
+  return same;
+}
+
+static void
+test_unshare_flags_are_individual (void)
+{
+  check (sandbox_shares_our_netns (BWRAP_UNSHARE_PID),
+         "asking for a pid namespace keeps the network namespace");
+  check (sandbox_shares_our_netns (BWRAP_UNSHARE_IPC),
+         "asking for an ipc namespace keeps the network namespace");
+  check (!sandbox_shares_our_netns (BWRAP_UNSHARE_NET),
+         "asking for a network namespace creates one");
+  check (!sandbox_shares_our_netns (BWRAP_UNSHARE_ALL),
+         "--unshare-all creates a network namespace");
+  check (sandbox_shares_our_netns (BWRAP_UNSHARE_ALL | BWRAP_SHARE_NET),
+         "--unshare-all with --share-net keeps the network namespace");
+}
+
+int
+main (void)
+{
+  if (mkdtemp (tmpdir) == NULL)
+    {
+      fprintf (stderr, "Can't create a temporary directory: %s\n", strerror (errno));
+      return 1;
+    }
+
+  snprintf (atexit_marker, sizeof (atexit_marker), "%s/atexit-ran", tmpdir);
+  snprintf (parent_only, sizeof (parent_only), "%s/parent-only", tmpdir);
+  snprintf (fd_listing, sizeof (fd_listing), "%s/fds.txt", tmpdir);
+
+  atexit (mark_atexit);
+
+  test_parse_errors_are_returned ();
+  test_parsing_leaves_the_caller_alone ();
+  test_spawn_does_not_wait ();
+  test_sandbox_is_isolated_from_the_caller ();
+  test_unshare_flags_are_individual ();
+
+  printf ("1..%d\n", checks);
+
+  if (failures > 0)
+    {
+      fprintf (stderr, "%d check(s) failed\n", failures);
+      return 1;
+    }
+
+  return 0;
+}
