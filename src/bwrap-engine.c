@@ -39,6 +39,7 @@
 #include "utils.h"
 #include "network.h"
 #include "bind-mount.h"
+#include "bwrap-options.h"
 
 #ifndef CLONE_NEWCGROUP
 #define CLONE_NEWCGROUP 0x02000000 /* New cgroup namespace */
@@ -65,45 +66,12 @@ static gid_t real_gid;
 static uid_t overflow_uid;
 static gid_t overflow_gid;
 static bool is_privileged; /* See acquire_privs() */
-static const char *argv0;
 static const char *host_tty_dev;
 static int proc_fd = -1;
-static const char *opt_exec_label = NULL;
-static const char *opt_file_label = NULL;
-static bool opt_as_pid_1;
 
-static const char *opt_chdir_path = NULL;
-static bool opt_assert_userns_disabled = FALSE;
-static bool opt_disable_userns = FALSE;
-static bool opt_unshare_user = FALSE;
-static bool opt_unshare_user_try = FALSE;
-static bool opt_unshare_pid = FALSE;
-static bool opt_unshare_ipc = FALSE;
-static bool opt_unshare_net = FALSE;
-static bool opt_unshare_uts = FALSE;
-static bool opt_unshare_cgroup = FALSE;
-static bool opt_unshare_cgroup_try = FALSE;
-static bool opt_needs_devpts = FALSE;
-static bool opt_new_session = FALSE;
-static bool opt_die_with_parent = FALSE;
-static uid_t opt_sandbox_uid = -1;
-static gid_t opt_sandbox_gid = -1;
-static int opt_sync_fd = -1;
-static int opt_block_fd = -1;
-static int opt_userns_block_fd = -1;
-static int opt_info_fd = -1;
-static int opt_json_status_fd = -1;
-static int opt_seccomp_fd = -1;
-static const char *opt_sandbox_hostname = NULL;
-static char *opt_args_data = NULL;  /* owned */
-static int opt_userns_fd = -1;
-static int opt_userns2_fd = -1;
-static int opt_pidns_fd = -1;
-static int next_perms = -1;
-static size_t next_size_arg = 0;
-
-#define CAP_TO_MASK_0(x) (1L << ((x) & 31))
-#define CAP_TO_MASK_1(x) CAP_TO_MASK_0(x - 32)
+/* The sandbox we are setting up. The engine runs in a process dedicated to
+ * it, so a single options object per process is all we need. */
+static bwrap_options *opts;
 
 typedef struct _NsInfo NsInfo;
 
@@ -114,63 +82,57 @@ struct _NsInfo {
 };
 
 static NsInfo ns_infos[] = {
-  {"cgroup", &opt_unshare_cgroup, 0},
-  {"ipc",    &opt_unshare_ipc,    0},
-  {"mnt",    NULL,                0},
-  {"net",    &opt_unshare_net,    0},
-  {"pid",    &opt_unshare_pid,    0},
+  {"cgroup", NULL, 0},
+  {"ipc",    NULL, 0},
+  {"mnt",    NULL, 0},
+  {"net",    NULL, 0},
+  {"pid",    NULL, 0},
   /* user namespace info omitted because it
    * is not (yet) valid when we obtain the
    * namespace info (get un-shared later) */
-  {"uts",    &opt_unshare_uts,    0},
-  {NULL,     NULL,                0}
+  {"uts",    NULL, 0},
+  {NULL,     NULL, 0}
 };
 
-typedef enum {
-  SETUP_BIND_MOUNT,
-  SETUP_RO_BIND_MOUNT,
-  SETUP_DEV_BIND_MOUNT,
-  SETUP_MOUNT_PROC,
-  SETUP_MOUNT_DEV,
-  SETUP_MOUNT_TMPFS,
-  SETUP_MOUNT_MQUEUE,
-  SETUP_MAKE_DIR,
-  SETUP_MAKE_FILE,
-  SETUP_MAKE_BIND_FILE,
-  SETUP_MAKE_RO_BIND_FILE,
-  SETUP_MAKE_SYMLINK,
-  SETUP_REMOUNT_RO_NO_RECURSIVE,
-  SETUP_SET_HOSTNAME,
-  SETUP_CHMOD,
-} SetupOpType;
-
-typedef enum {
-  NO_CREATE_DEST = (1 << 0),
-  ALLOW_NOTEXIST = (2 << 0),
-} SetupOpFlag;
-
-typedef struct _SetupOp SetupOp;
-
-struct _SetupOp
+static void
+ns_infos_init (void)
 {
-  SetupOpType type;
-  const char *source;
-  const char *dest;
-  int         fd;
-  SetupOpFlag flags;
-  int         perms;
-  size_t      size;  /* number of bytes, zero means unset/default */
-  SetupOp    *next;
-};
+  ns_infos[0].do_unshare = &opts->opt_unshare_cgroup;
+  ns_infos[1].do_unshare = &opts->opt_unshare_ipc;
+  ns_infos[3].do_unshare = &opts->opt_unshare_net;
+  ns_infos[4].do_unshare = &opts->opt_unshare_pid;
+  ns_infos[5].do_unshare = &opts->opt_unshare_uts;
+}
 
-typedef struct _LockFile LockFile;
-
-struct _LockFile
+/* Applies the environment operations recorded while parsing, in order */
+static void
+apply_env_ops (void)
 {
-  const char *path;
-  int         fd;
-  LockFile   *next;
-};
+  EnvOp *env_op;
+
+  for (env_op = opts->env_ops; env_op != NULL; env_op = env_op->next)
+    {
+      switch (env_op->type)
+        {
+        case ENV_OP_CLEAR:
+          xclearenv ();
+          break;
+
+        case ENV_OP_SET:
+          xsetenv (env_op->name, env_op->value, 1);
+          break;
+
+        case ENV_OP_UNSET:
+          xunsetenv (env_op->name);
+          break;
+
+        default:
+          die ("Unknown environment operation %d", env_op->type);
+        }
+    }
+}
+
+
 
 enum {
   PRIV_SEP_OP_DONE,
@@ -193,99 +155,13 @@ typedef struct
   uint32_t arg2_offset;
 } PrivSepOp;
 
-/*
- * DEFINE_LINKED_LIST:
- * @Type: A struct with a `Type *next` member
- * @name: Used to form the names of variables and functions
- *
- * Define a global linked list of @Type structures, with pointers
- * `NAMEs` to the head of the list and `last_NAME` to the tail of the
- * list.
- *
- * A new zero-filled item can be allocated and appended to the list
- * by calling `_NAME_append_new()`, which returns the new item.
- */
-#define DEFINE_LINKED_LIST(Type, name) \
-static Type *name ## s = NULL; \
-static Type *last_ ## name = NULL; \
-\
-static inline Type * \
-_ ## name ## _append_new (void) \
-{ \
-  Type *self = xcalloc (sizeof (Type)); \
-\
-  if (last_ ## name != NULL) \
-    last_ ## name ->next = self; \
-  else \
-    name ## s = self; \
-\
-  last_ ## name = self; \
-  return self; \
-}
-
-DEFINE_LINKED_LIST (SetupOp, op)
-
-static SetupOp *
-setup_op_new (SetupOpType type)
-{
-  SetupOp *op = _op_append_new ();
-
-  op->type = type;
-  op->fd = -1;
-  op->flags = 0;
-  return op;
-}
-
-DEFINE_LINKED_LIST (LockFile, lock_file)
-
-static LockFile *
-lock_file_new (const char *path)
-{
-  LockFile *lock = _lock_file_append_new ();
-
-  lock->path = path;
-  return lock;
-}
-
-typedef struct _SeccompProgram SeccompProgram;
-
-struct _SeccompProgram
-{
-  struct sock_fprog  program;
-  SeccompProgram    *next;
-};
-
-DEFINE_LINKED_LIST (SeccompProgram, seccomp_program)
-
-static SeccompProgram *
-seccomp_program_new (int *fd)
-{
-  SeccompProgram *self = _seccomp_program_append_new ();
-  cleanup_free char *data = NULL;
-  size_t len;
-
-  data = load_file_data (*fd, &len);
-
-  if (data == NULL)
-    die_with_error ("Can't read seccomp data");
-
-  close (*fd);
-  *fd = -1;
-
-  if (len % 8 != 0)
-    die ("Invalid seccomp data, must be multiple of 8");
-
-  self->program.len = len / 8;
-  self->program.filter = (struct sock_filter *) steal_pointer (&data);
-  return self;
-}
 
 static void
 seccomp_programs_apply (void)
 {
   SeccompProgram *program;
 
-  for (program = seccomp_programs; program != NULL; program = program->next)
+  for (program = opts->seccomp_programs; program != NULL; program = program->next)
     {
       if (prctl (PR_SET_SECCOMP, SECCOMP_MODE_FILTER, &program->program) != 0)
         {
@@ -300,74 +176,6 @@ seccomp_programs_apply (void)
     }
 }
 
-static void
-usage (int ecode, FILE *out)
-{
-  fprintf (out, "usage: %s [OPTIONS...] [--] COMMAND [ARGS...]\n\n", argv0 ? argv0 : "bwrap");
-
-  fprintf (out,
-           "    --help                       Print this help\n"
-           "    --version                    Print version\n"
-           "    --args FD                    Parse NUL-separated args from FD\n"
-           "    --unshare-all                Unshare every namespace we support by default\n"
-           "    --share-net                  Retain the network namespace (can only combine with --unshare-all)\n"
-           "    --unshare-user               Create new user namespace (may be automatically implied if not setuid)\n"
-           "    --unshare-user-try           Create new user namespace if possible else continue by skipping it\n"
-           "    --unshare-ipc                Create new ipc namespace\n"
-           "    --unshare-pid                Create new pid namespace\n"
-           "    --unshare-net                Create new network namespace\n"
-           "    --unshare-uts                Create new uts namespace\n"
-           "    --unshare-cgroup             Create new cgroup namespace\n"
-           "    --unshare-cgroup-try         Create new cgroup namespace if possible else continue by skipping it\n"
-           "    --userns FD                  Use this user namespace (cannot combine with --unshare-user)\n"
-           "    --userns2 FD                 After setup switch to this user namespace, only useful with --userns\n"
-           "    --disable-userns             Disable further use of user namespaces inside sandbox\n"
-           "    --assert-userns-disabled     Fail unless further use of user namespace inside sandbox is disabled\n"
-           "    --pidns FD                   Use this pid namespace (as parent namespace if using --unshare-pid)\n"
-           "    --uid UID                    Custom uid in the sandbox (requires --unshare-user or --userns)\n"
-           "    --gid GID                    Custom gid in the sandbox (requires --unshare-user or --userns)\n"
-           "    --hostname NAME              Custom hostname in the sandbox (requires --unshare-uts)\n"
-           "    --chdir DIR                  Change directory to DIR\n"
-           "    --clearenv                   Unset all environment variables\n"
-           "    --setenv VAR VALUE           Set an environment variable\n"
-           "    --unsetenv VAR               Unset an environment variable\n"
-           "    --lock-file DEST             Take a lock on DEST while sandbox is running\n"
-           "    --sync-fd FD                 Keep this fd open while sandbox is running\n"
-           "    --bind SRC DEST              Bind mount the host path SRC on DEST\n"
-           "    --bind-try SRC DEST          Equal to --bind but ignores non-existent SRC\n"
-           "    --dev-bind SRC DEST          Bind mount the host path SRC on DEST, allowing device access\n"
-           "    --dev-bind-try SRC DEST      Equal to --dev-bind but ignores non-existent SRC\n"
-           "    --ro-bind SRC DEST           Bind mount the host path SRC readonly on DEST\n"
-           "    --ro-bind-try SRC DEST       Equal to --ro-bind but ignores non-existent SRC\n"
-           "    --remount-ro DEST            Remount DEST as readonly; does not recursively remount\n"
-           "    --exec-label LABEL           Exec label for the sandbox\n"
-           "    --file-label LABEL           File label for temporary sandbox content\n"
-           "    --proc DEST                  Mount new procfs on DEST\n"
-           "    --dev DEST                   Mount new dev on DEST\n"
-           "    --tmpfs DEST                 Mount new tmpfs on DEST\n"
-           "    --mqueue DEST                Mount new mqueue on DEST\n"
-           "    --dir DEST                   Create dir at DEST\n"
-           "    --file FD DEST               Copy from FD to destination DEST\n"
-           "    --bind-data FD DEST          Copy from FD to file which is bind-mounted on DEST\n"
-           "    --ro-bind-data FD DEST       Copy from FD to file which is readonly bind-mounted on DEST\n"
-           "    --symlink SRC DEST           Create symlink at DEST with target SRC\n"
-           "    --seccomp FD                 Load and use seccomp rules from FD (not repeatable)\n"
-           "    --add-seccomp-fd FD          Load and use seccomp rules from FD (repeatable)\n"
-           "    --block-fd FD                Block on FD until some data to read is available\n"
-           "    --userns-block-fd FD         Block on FD until the user namespace is ready\n"
-           "    --info-fd FD                 Write information about the running container to FD\n"
-           "    --json-status-fd FD          Write container status to FD as multiple JSON documents\n"
-           "    --new-session                Create a new terminal session\n"
-           "    --die-with-parent            Kills with SIGKILL child process (COMMAND) when bwrap or bwrap's parent dies.\n"
-           "    --as-pid-1                   Do not install a reaper process with PID=1\n"
-           "    --cap-add CAP                Add cap CAP when running as privileged user\n"
-           "    --cap-drop CAP               Drop cap CAP when running as privileged user\n"
-           "    --perms OCTAL                Set permissions of next argument (--bind-data, --file, etc.)\n"
-           "    --size BYTES                 Set size of next argument (only for --tmpfs)\n"
-           "    --chmod OCTAL PATH           Change permissions of PATH (must already exist)\n"
-          );
-  exit (ecode);
-}
 
 /* If --die-with-parent was specified, use PDEATHSIG to ensure SIGKILL
  * is sent to the current process when our parent dies.
@@ -375,7 +183,7 @@ usage (int ecode, FILE *out)
 static void
 handle_die_with_parent (void)
 {
-  if (opt_die_with_parent && prctl (PR_SET_PDEATHSIG, SIGKILL, 0, 0, 0) != 0)
+  if (opts->opt_die_with_parent && prctl (PR_SET_PDEATHSIG, SIGKILL, 0, 0, 0) != 0)
     die_with_error ("prctl");
 }
 
@@ -462,7 +270,7 @@ report_child_exit_status (int exitc, int setup_finished_fd)
   ssize_t s;
   char data[2];
   cleanup_free char *output = NULL;
-  if (opt_json_status_fd == -1 || setup_finished_fd == -1)
+  if (opts->opt_json_status_fd == -1 || setup_finished_fd == -1)
     return;
 
   s = TEMP_FAILURE_RETRY (read (setup_finished_fd, data, sizeof data));
@@ -472,9 +280,9 @@ report_child_exit_status (int exitc, int setup_finished_fd)
     return;
 
   output = xasprintf ("{ \"exit-code\": %i }\n", exitc);
-  dump_info (opt_json_status_fd, output, FALSE);
-  close (opt_json_status_fd);
-  opt_json_status_fd = -1;
+  dump_info (opts->opt_json_status_fd, output, FALSE);
+  close (opts->opt_json_status_fd);
+  opts->opt_json_status_fd = -1;
   close (setup_finished_fd);
 }
 
@@ -505,8 +313,8 @@ monitor_child (int event_fd, pid_t child_pid, int setup_finished_fd)
      Any passed in fds have been passed on to the child anyway. */
   if (event_fd != -1)
     dont_close[j++] = event_fd;
-  if (opt_json_status_fd != -1)
-    dont_close[j++] = opt_json_status_fd;
+  if (opts->opt_json_status_fd != -1)
+    dont_close[j++] = opts->opt_json_status_fd;
   if (setup_finished_fd != -1)
     dont_close[j++] = setup_finished_fd;
   assert (j < sizeof(dont_close)/sizeof(*dont_close));
@@ -592,7 +400,7 @@ do_init (int event_fd, pid_t initial_pid)
   int initial_exit_status = 1;
   LockFile *lock;
 
-  for (lock = lock_files; lock != NULL; lock = lock->next)
+  for (lock = opts->lock_files; lock != NULL; lock = lock->next)
     {
       int fd = open (lock->path, O_RDONLY | O_CLOEXEC);
       if (fd == -1)
@@ -648,7 +456,7 @@ do_init (int event_fd, pid_t initial_pid)
     }
 
   /* Close FDs. */
-  for (lock = lock_files; lock != NULL; lock = lock->next)
+  for (lock = opts->lock_files; lock != NULL; lock = lock->next)
     {
       if (lock->fd >= 0)
         {
@@ -663,10 +471,6 @@ do_init (int event_fd, pid_t initial_pid)
 #define CAP_TO_MASK_0(x) (1L << ((x) & 31))
 #define CAP_TO_MASK_1(x) CAP_TO_MASK_0(x - 32)
 
-/* Set if --cap-add or --cap-drop were used */
-static bool opt_cap_add_or_drop_used;
-/* The capability set we'll target, used if above is true */
-static uint32_t requested_caps[2] = {0, 0};
 
 /* low 32bit caps needed */
 /* CAP_SYS_PTRACE is needed to dereference the symlinks in /proc/<pid>/ns/, see namespaces(7) */
@@ -704,17 +508,17 @@ drop_all_caps (bool keep_requested_caps)
        * policy denying capset() for dubious reasons.
        * <https://github.com/projectatomic/bubblewrap/pull/122>
        */
-      if (!opt_cap_add_or_drop_used && real_uid == 0)
+      if (!opts->opt_cap_add_or_drop_used && real_uid == 0)
         {
           assert (!is_privileged);
           return;
         }
-      data[0].effective = requested_caps[0];
-      data[0].permitted = requested_caps[0];
-      data[0].inheritable = requested_caps[0];
-      data[1].effective = requested_caps[1];
-      data[1].permitted = requested_caps[1];
-      data[1].inheritable = requested_caps[1];
+      data[0].effective = opts->requested_caps[0];
+      data[0].permitted = opts->requested_caps[0];
+      data[0].inheritable = opts->requested_caps[0];
+      data[1].effective = opts->requested_caps[1];
+      data[1].permitted = opts->requested_caps[1];
+      data[1].inheritable = opts->requested_caps[1];
     }
 
   if (capset (&hdr, data) < 0)
@@ -799,7 +603,7 @@ static void
 drop_cap_bounding_set (bool drop_all)
 {
   if (!drop_all)
-    prctl_caps (requested_caps, TRUE, FALSE);
+    prctl_caps (opts->requested_caps, TRUE, FALSE);
   else
     {
       uint32_t no_caps[2] = {0, 0};
@@ -812,7 +616,7 @@ set_ambient_capabilities (void)
 {
   if (is_privileged)
     return;
-  prctl_caps (requested_caps, FALSE, TRUE);
+  prctl_caps (opts->requested_caps, FALSE, TRUE);
 }
 
 /* This acquires the privileges that the bwrap will need it to work.
@@ -887,8 +691,8 @@ acquire_privs (void)
       if (capget (&hdr, data) < 0)
         die_with_error ("capget (for uid == 0) failed");
 
-      requested_caps[0] = data[0].effective;
-      requested_caps[1] = data[1].effective;
+      opts->requested_caps[0] = data[0].effective;
+      opts->requested_caps[1] = data[1].effective;
     }
 
   /* Else, we try unprivileged user namespaces */
@@ -899,17 +703,17 @@ static void
 switch_to_user_with_privs (void)
 {
   /* If we're in a new user namespace, we got back the bounding set, clear it again */
-  if (opt_unshare_user || opt_userns_fd != -1)
+  if (opts->opt_unshare_user || opts->opt_userns_fd != -1)
     drop_cap_bounding_set (FALSE);
 
   /* If we switched to a new user namespace it may allow other uids/gids, so switch to the target one */
-  if (opt_userns_fd != -1)
+  if (opts->opt_userns_fd != -1)
     {
-      if (opt_sandbox_uid != real_uid && setuid (opt_sandbox_uid) < 0)
-        die_with_error ("unable to switch to uid %d", opt_sandbox_uid);
+      if (opts->opt_sandbox_uid != real_uid && setuid (opts->opt_sandbox_uid) < 0)
+        die_with_error ("unable to switch to uid %d", opts->opt_sandbox_uid);
 
-      if (opt_sandbox_gid != real_gid && setgid (opt_sandbox_gid) < 0)
-        die_with_error ("unable to switch to gid %d", opt_sandbox_gid);
+      if (opts->opt_sandbox_gid != real_gid && setgid (opts->opt_sandbox_gid) < 0)
+        die_with_error ("unable to switch to gid %d", opts->opt_sandbox_gid);
     }
 
   if (!is_privileged)
@@ -919,7 +723,7 @@ switch_to_user_with_privs (void)
   if (prctl (PR_SET_KEEPCAPS, 1, 0, 0, 0) < 0)
     die_with_error ("prctl(PR_SET_KEEPCAPS) failed");
 
-  if (setuid (opt_sandbox_uid) < 0)
+  if (setuid (opts->opt_sandbox_uid) < 0)
     die_with_error ("unable to drop root uid");
 
   /* Regain effective required capabilities from permitted */
@@ -934,7 +738,7 @@ drop_privs (bool keep_requested_caps,
   assert (!keep_requested_caps || !is_privileged);
   /* Drop root uid */
   if (is_privileged && !already_changed_uid &&
-      setuid (opt_sandbox_uid) < 0)
+      setuid (opts->opt_sandbox_uid) < 0)
     die_with_error ("unable to drop root uid");
 
   drop_all_caps (keep_requested_caps);
@@ -1136,7 +940,7 @@ privileged_op (int         privileged_op_socket,
         else
           mode = xasprintf ("mode=%#o", perms);
 
-        cleanup_free char *opt = label_mount (mode, opt_file_label);
+        cleanup_free char *opt = label_mount (mode, opts->opt_file_label);
         if (mount ("tmpfs", arg1, "tmpfs", MS_NOSUID | MS_NODEV, opt) != 0)
           die_with_error ("Can't mount tmpfs on %s", arg1);
         break;
@@ -1156,7 +960,7 @@ privileged_op (int         privileged_op_socket,
     case PRIV_SEP_OP_SET_HOSTNAME:
       /* This is checked at the start, but lets verify it here in case
          something manages to send hacked priv-sep operation requests. */
-      if (!opt_unshare_uts)
+      if (!opts->opt_unshare_uts)
         die ("Refusing to set hostname in original namespace");
       if (sethostname (arg1, strlen(arg1)) != 0)
         die_with_error ("Can't set hostname to %s", arg1);
@@ -1177,7 +981,7 @@ setup_newroot (bool unshare_pid,
 {
   SetupOp *op;
 
-  for (op = ops; op != NULL; op = op->next)
+  for (op = opts->ops; op != NULL; op = op->next)
     {
       cleanup_free char *source = NULL;
       cleanup_free char *dest = NULL;
@@ -1248,7 +1052,7 @@ setup_newroot (bool unshare_pid,
           if (ensure_dir (dest, 0755) != 0)
             die_with_error ("Can't mkdir %s", op->dest);
 
-          if (unshare_pid || opt_pidns_fd != -1)
+          if (unshare_pid || opts->opt_pidns_fd != -1)
             {
               /* Our own procfs */
               privileged_op (privileged_op_socket,
@@ -1498,7 +1302,7 @@ close_ops_fd (void)
 {
   SetupOp *op;
 
-  for (op = ops; op != NULL; op = op->next)
+  for (op = opts->ops; op != NULL; op = op->next)
     {
       if (op->fd != -1)
         {
@@ -1517,9 +1321,9 @@ resolve_symlinks_in_ops (void)
 {
   SetupOp *op;
 
-  for (op = ops; op != NULL; op = op->next)
+  for (op = opts->ops; op != NULL; op = op->next)
     {
-      const char *old_source;
+      char *old_source;
 
       switch (op->type)
         {
@@ -1534,6 +1338,10 @@ resolve_symlinks_in_ops (void)
                 op->source = old_source;
               else
                 die_with_error("Can't find source path %s", old_source);
+            }
+          else
+            {
+              free (old_source);
             }
           break;
 
@@ -1608,936 +1416,8 @@ read_priv_sec_op (int          read_socket,
   return op->op;
 }
 
-static void __attribute__ ((noreturn))
-print_version_and_exit (void)
-{
-  printf ("%s\n", PACKAGE_STRING);
-  exit (0);
-}
 
-static int
-is_modifier_option (const char *option)
-{
-  return strcmp (option, "--perms") == 0
-         || strcmp(option, "--size") == 0;
-}
 
-static void
-warn_only_last_option (const char *name)
-{
-  warn ("Only the last %s option will take effect", name);
-}
-
-static void
-parse_args_recurse (int          *argcp,
-                    const char ***argvp,
-                    bool          in_file,
-                    int          *total_parsed_argc_p)
-{
-  SetupOp *op;
-  int argc = *argcp;
-  const char **argv = *argvp;
-  /* I can't imagine a case where someone wants more than this.
-   * If you do...you should be able to pass multiple files
-   * via a single tmpfs and linking them there, etc.
-   *
-   * We're adding this hardening due to precedent from
-   * http://googleprojectzero.blogspot.com/2014/08/the-poisoned-nul-byte-2014-edition.html
-   *
-   * I picked 9000 because the Internet told me to and it was hard to
-   * resist.
-   */
-  static const int32_t MAX_ARGS = 9000;
-
-  if (*total_parsed_argc_p > MAX_ARGS)
-    die ("Exceeded maximum number of arguments %u", MAX_ARGS);
-
-  while (argc > 0)
-    {
-      const char *arg = argv[0];
-
-      if (strcmp (arg, "--help") == 0)
-        {
-          usage (EXIT_SUCCESS, stdout);
-        }
-      else if (strcmp (arg, "--version") == 0)
-        {
-          print_version_and_exit ();
-        }
-      else if (strcmp (arg, "--args") == 0)
-        {
-          int the_fd;
-          char *endptr;
-          const char *p, *data_end;
-          size_t data_len;
-          cleanup_free const char **data_argv = NULL;
-          const char **data_argv_copy;
-          int data_argc;
-          int i;
-
-          if (in_file)
-            die ("--args not supported in arguments file");
-
-          if (argc < 2)
-            die ("--args takes an argument");
-
-          the_fd = strtol (argv[1], &endptr, 10);
-          if (argv[1][0] == 0 || endptr[0] != 0 || the_fd < 0)
-            die ("Invalid fd: %s", argv[1]);
-
-          /* opt_args_data is essentially a recursive argv array, which we must
-           * keep allocated until exit time, since its argv entries get used
-           * by the other cases in parse_args_recurse() when we recurse. */
-          opt_args_data = load_file_data (the_fd, &data_len);
-          if (opt_args_data == NULL)
-            die_with_error ("Can't read --args data");
-          (void) close (the_fd);
-
-          data_end = opt_args_data + data_len;
-          data_argc = 0;
-
-          p = opt_args_data;
-          while (p != NULL && p < data_end)
-            {
-              data_argc++;
-              (*total_parsed_argc_p)++;
-              if (*total_parsed_argc_p > MAX_ARGS)
-                die ("Exceeded maximum number of arguments %u", MAX_ARGS);
-              p = memchr (p, 0, data_end - p);
-              if (p != NULL)
-                p++;
-            }
-
-          data_argv = xcalloc (sizeof (char *) * (data_argc + 1));
-
-          i = 0;
-          p = opt_args_data;
-          while (p != NULL && p < data_end)
-            {
-              /* Note: load_file_data always adds a nul terminator, so this is safe
-               * even for the last string. */
-              data_argv[i++] = p;
-              p = memchr (p, 0, data_end - p);
-              if (p != NULL)
-                p++;
-            }
-
-          data_argv_copy = data_argv; /* Don't change data_argv, we need to free it */
-          parse_args_recurse (&data_argc, &data_argv_copy, TRUE, total_parsed_argc_p);
-
-          argv += 1;
-          argc -= 1;
-        }
-      else if (strcmp (arg, "--unshare-all") == 0)
-        {
-          /* Keep this in order with the older (legacy) --unshare arguments,
-           * we use the --try variants of user and cgroup, since we want
-           * to support systems/kernels without support for those.
-           */
-          opt_unshare_user_try = opt_unshare_ipc = opt_unshare_pid =
-            opt_unshare_uts = opt_unshare_cgroup_try =
-            opt_unshare_net = TRUE;
-        }
-      /* Begin here the older individual --unshare variants */
-      else if (strcmp (arg, "--unshare-user") == 0)
-        {
-          opt_unshare_user = TRUE;
-        }
-      else if (strcmp (arg, "--unshare-user-try") == 0)
-        {
-          opt_unshare_user_try = TRUE;
-        }
-      else if (strcmp (arg, "--unshare-ipc") == 0)
-        {
-          opt_unshare_ipc = TRUE;
-        }
-      else if (strcmp (arg, "--unshare-pid") == 0)
-        {
-          opt_unshare_pid = TRUE;
-        }
-      else if (strcmp (arg, "--unshare-net") == 0)
-        {
-          opt_unshare_net = TRUE;
-        }
-      else if (strcmp (arg, "--unshare-uts") == 0)
-        {
-          opt_unshare_uts = TRUE;
-        }
-      else if (strcmp (arg, "--unshare-cgroup") == 0)
-        {
-          opt_unshare_cgroup = TRUE;
-        }
-      else if (strcmp (arg, "--unshare-cgroup-try") == 0)
-        {
-          opt_unshare_cgroup_try = TRUE;
-        }
-      /* Begin here the newer --share variants */
-      else if (strcmp (arg, "--share-net") == 0)
-        {
-          opt_unshare_net = FALSE;
-        }
-      /* End --share variants, other arguments begin */
-      else if (strcmp (arg, "--chdir") == 0)
-        {
-          if (argc < 2)
-            die ("--chdir takes one argument");
-
-          if (opt_chdir_path != NULL)
-            warn_only_last_option ("--chdir");
-
-          opt_chdir_path = argv[1];
-          argv++;
-          argc--;
-        }
-      else if (strcmp (arg, "--disable-userns") == 0)
-        {
-          opt_disable_userns = TRUE;
-        }
-      else if (strcmp (arg, "--assert-userns-disabled") == 0)
-        {
-          opt_assert_userns_disabled = TRUE;
-        }
-      else if (strcmp (arg, "--remount-ro") == 0)
-        {
-          if (argc < 2)
-            die ("--remount-ro takes one argument");
-
-          op = setup_op_new (SETUP_REMOUNT_RO_NO_RECURSIVE);
-          op->dest = argv[1];
-
-          argv++;
-          argc--;
-        }
-      else if (strcmp(arg, "--bind") == 0 ||
-               strcmp(arg, "--bind-try") == 0)
-        {
-          if (argc < 3)
-            die ("%s takes two arguments", arg);
-
-          op = setup_op_new (SETUP_BIND_MOUNT);
-          op->source = argv[1];
-          op->dest = argv[2];
-          if (strcmp(arg, "--bind-try") == 0)
-            op->flags = ALLOW_NOTEXIST;
-
-          argv += 2;
-          argc -= 2;
-        }
-      else if (strcmp(arg, "--ro-bind") == 0 ||
-               strcmp(arg, "--ro-bind-try") == 0)
-        {
-          if (argc < 3)
-            die ("%s takes two arguments", arg);
-
-          op = setup_op_new (SETUP_RO_BIND_MOUNT);
-          op->source = argv[1];
-          op->dest = argv[2];
-          if (strcmp(arg, "--ro-bind-try") == 0)
-            op->flags = ALLOW_NOTEXIST;
-
-          argv += 2;
-          argc -= 2;
-        }
-      else if (strcmp (arg, "--dev-bind") == 0 ||
-               strcmp (arg, "--dev-bind-try") == 0)
-        {
-          if (argc < 3)
-            die ("%s takes two arguments", arg);
-
-          op = setup_op_new (SETUP_DEV_BIND_MOUNT);
-          op->source = argv[1];
-          op->dest = argv[2];
-          if (strcmp(arg, "--dev-bind-try") == 0)
-            op->flags = ALLOW_NOTEXIST;
-
-          argv += 2;
-          argc -= 2;
-        }
-      else if (strcmp (arg, "--proc") == 0)
-        {
-          if (argc < 2)
-            die ("--proc takes an argument");
-
-          op = setup_op_new (SETUP_MOUNT_PROC);
-          op->dest = argv[1];
-
-          argv += 1;
-          argc -= 1;
-        }
-      else if (strcmp (arg, "--exec-label") == 0)
-        {
-          if (argc < 2)
-            die ("--exec-label takes an argument");
-
-          if (opt_exec_label != NULL)
-            warn_only_last_option ("--exec-label");
-
-          opt_exec_label = argv[1];
-          die_unless_label_valid (opt_exec_label);
-
-          argv += 1;
-          argc -= 1;
-        }
-      else if (strcmp (arg, "--file-label") == 0)
-        {
-          if (argc < 2)
-            die ("--file-label takes an argument");
-
-          if (opt_file_label != NULL)
-            warn_only_last_option ("--file-label");
-
-          opt_file_label = argv[1];
-          die_unless_label_valid (opt_file_label);
-          if (label_create_file (opt_file_label))
-            die_with_error ("--file-label setup failed");
-
-          argv += 1;
-          argc -= 1;
-        }
-      else if (strcmp (arg, "--dev") == 0)
-        {
-          if (argc < 2)
-            die ("--dev takes an argument");
-
-          op = setup_op_new (SETUP_MOUNT_DEV);
-          op->dest = argv[1];
-          opt_needs_devpts = TRUE;
-
-          argv += 1;
-          argc -= 1;
-        }
-      else if (strcmp (arg, "--tmpfs") == 0)
-        {
-          if (argc < 2)
-            die ("--tmpfs takes an argument");
-
-          op = setup_op_new (SETUP_MOUNT_TMPFS);
-          op->dest = argv[1];
-
-          /* We historically hard-coded the mode of a tmpfs as 0755. */
-          if (next_perms >= 0)
-            op->perms = next_perms;
-          else
-            op->perms = 0755;
-
-          next_perms = -1;
-
-          /* If the option is unset, next_size_arg is zero, which results in
-           * the default tmpfs size. This is exactly what we want. */
-          op->size = next_size_arg;
-
-          next_size_arg = 0;
-
-          argv += 1;
-          argc -= 1;
-        }
-      else if (strcmp (arg, "--mqueue") == 0)
-        {
-          if (argc < 2)
-            die ("--mqueue takes an argument");
-
-          op = setup_op_new (SETUP_MOUNT_MQUEUE);
-          op->dest = argv[1];
-
-          argv += 1;
-          argc -= 1;
-        }
-      else if (strcmp (arg, "--dir") == 0)
-        {
-          if (argc < 2)
-            die ("--dir takes an argument");
-
-          op = setup_op_new (SETUP_MAKE_DIR);
-          op->dest = argv[1];
-
-          /* We historically hard-coded the mode of a --dir as 0755. */
-          if (next_perms >= 0)
-            op->perms = next_perms;
-          else
-            op->perms = 0755;
-
-          next_perms = -1;
-          argv += 1;
-          argc -= 1;
-        }
-      else if (strcmp (arg, "--file") == 0)
-        {
-          int file_fd;
-          char *endptr;
-
-          if (argc < 3)
-            die ("--file takes two arguments");
-
-          file_fd = strtol (argv[1], &endptr, 10);
-          if (argv[1][0] == 0 || endptr[0] != 0 || file_fd < 0)
-            die ("Invalid fd: %s", argv[1]);
-
-          op = setup_op_new (SETUP_MAKE_FILE);
-          op->fd = file_fd;
-          op->dest = argv[2];
-
-          /* We historically hard-coded the mode of a --file as 0666. */
-          if (next_perms >= 0)
-            op->perms = next_perms;
-          else
-            op->perms = 0666;
-
-          next_perms = -1;
-          argv += 2;
-          argc -= 2;
-        }
-      else if (strcmp (arg, "--bind-data") == 0)
-        {
-          int file_fd;
-          char *endptr;
-
-          if (argc < 3)
-            die ("--bind-data takes two arguments");
-
-          file_fd = strtol (argv[1], &endptr, 10);
-          if (argv[1][0] == 0 || endptr[0] != 0 || file_fd < 0)
-            die ("Invalid fd: %s", argv[1]);
-
-          op = setup_op_new (SETUP_MAKE_BIND_FILE);
-          op->fd = file_fd;
-          op->dest = argv[2];
-
-          /* This is consistent with previous bubblewrap behaviour:
-           * before implementing --perms, we took the permissions
-           * given to us by mkstemp(), which are documented to be 0600. */
-          if (next_perms >= 0)
-            op->perms = next_perms;
-          else
-            op->perms = 0600;
-
-          next_perms = -1;
-          argv += 2;
-          argc -= 2;
-        }
-      else if (strcmp (arg, "--ro-bind-data") == 0)
-        {
-          int file_fd;
-          char *endptr;
-
-          if (argc < 3)
-            die ("--ro-bind-data takes two arguments");
-
-          file_fd = strtol (argv[1], &endptr, 10);
-          if (argv[1][0] == 0 || endptr[0] != 0 || file_fd < 0)
-            die ("Invalid fd: %s", argv[1]);
-
-          op = setup_op_new (SETUP_MAKE_RO_BIND_FILE);
-          op->fd = file_fd;
-          op->dest = argv[2];
-
-          /* This is consistent with previous bubblewrap behaviour:
-           * before implementing --perms, we took the permissions
-           * given to us by mkstemp(), which are documented to be 0600. */
-          if (next_perms >= 0)
-            op->perms = next_perms;
-          else
-            op->perms = 0600;
-
-          next_perms = -1;
-          argv += 2;
-          argc -= 2;
-        }
-      else if (strcmp (arg, "--symlink") == 0)
-        {
-          if (argc < 3)
-            die ("--symlink takes two arguments");
-
-          op = setup_op_new (SETUP_MAKE_SYMLINK);
-          op->source = argv[1];
-          op->dest = argv[2];
-
-          argv += 2;
-          argc -= 2;
-        }
-      else if (strcmp (arg, "--lock-file") == 0)
-        {
-          if (argc < 2)
-            die ("--lock-file takes an argument");
-
-          (void) lock_file_new (argv[1]);
-
-          argv += 1;
-          argc -= 1;
-        }
-      else if (strcmp (arg, "--sync-fd") == 0)
-        {
-          int the_fd;
-          char *endptr;
-
-          if (argc < 2)
-            die ("--sync-fd takes an argument");
-
-          if (opt_sync_fd != -1)
-            warn_only_last_option ("--sync-fd");
-
-          the_fd = strtol (argv[1], &endptr, 10);
-          if (argv[1][0] == 0 || endptr[0] != 0 || the_fd < 0)
-            die ("Invalid fd: %s", argv[1]);
-
-          opt_sync_fd = the_fd;
-
-          argv += 1;
-          argc -= 1;
-        }
-      else if (strcmp (arg, "--block-fd") == 0)
-        {
-          int the_fd;
-          char *endptr;
-
-          if (argc < 2)
-            die ("--block-fd takes an argument");
-
-          if (opt_block_fd != -1)
-            warn_only_last_option ("--block-fd");
-
-          the_fd = strtol (argv[1], &endptr, 10);
-          if (argv[1][0] == 0 || endptr[0] != 0 || the_fd < 0)
-            die ("Invalid fd: %s", argv[1]);
-
-          opt_block_fd = the_fd;
-
-          argv += 1;
-          argc -= 1;
-        }
-      else if (strcmp (arg, "--userns-block-fd") == 0)
-        {
-          int the_fd;
-          char *endptr;
-
-          if (argc < 2)
-            die ("--userns-block-fd takes an argument");
-
-          if (opt_userns_block_fd != -1)
-            warn_only_last_option ("--userns-block-fd");
-
-          the_fd = strtol (argv[1], &endptr, 10);
-          if (argv[1][0] == 0 || endptr[0] != 0 || the_fd < 0)
-            die ("Invalid fd: %s", argv[1]);
-
-          opt_userns_block_fd = the_fd;
-
-          argv += 1;
-          argc -= 1;
-        }
-      else if (strcmp (arg, "--info-fd") == 0)
-        {
-          int the_fd;
-          char *endptr;
-
-          if (argc < 2)
-            die ("--info-fd takes an argument");
-
-          if (opt_info_fd != -1)
-            warn_only_last_option ("--info-fd");
-
-          the_fd = strtol (argv[1], &endptr, 10);
-          if (argv[1][0] == 0 || endptr[0] != 0 || the_fd < 0)
-            die ("Invalid fd: %s", argv[1]);
-
-          opt_info_fd = the_fd;
-
-          argv += 1;
-          argc -= 1;
-        }
-      else if (strcmp (arg, "--json-status-fd") == 0)
-        {
-          int the_fd;
-          char *endptr;
-
-          if (argc < 2)
-            die ("--json-status-fd takes an argument");
-
-          if (opt_json_status_fd != -1)
-            warn_only_last_option ("--json-status-fd");
-
-          the_fd = strtol (argv[1], &endptr, 10);
-          if (argv[1][0] == 0 || endptr[0] != 0 || the_fd < 0)
-            die ("Invalid fd: %s", argv[1]);
-
-          opt_json_status_fd = the_fd;
-
-          argv += 1;
-          argc -= 1;
-        }
-      else if (strcmp (arg, "--seccomp") == 0)
-        {
-          int the_fd;
-          char *endptr;
-
-          if (argc < 2)
-            die ("--seccomp takes an argument");
-
-          if (seccomp_programs != NULL)
-            die ("--seccomp cannot be combined with --add-seccomp-fd");
-
-          if (opt_seccomp_fd != -1)
-            warn_only_last_option ("--seccomp");
-
-          the_fd = strtol (argv[1], &endptr, 10);
-          if (argv[1][0] == 0 || endptr[0] != 0 || the_fd < 0)
-            die ("Invalid fd: %s", argv[1]);
-
-          opt_seccomp_fd = the_fd;
-
-          argv += 1;
-          argc -= 1;
-        }
-      else if (strcmp (arg, "--add-seccomp-fd") == 0)
-        {
-          int the_fd;
-          char *endptr;
-
-          if (argc < 2)
-            die ("--add-seccomp-fd takes an argument");
-
-          if (opt_seccomp_fd != -1)
-            die ("--add-seccomp-fd cannot be combined with --seccomp");
-
-          the_fd = strtol (argv[1], &endptr, 10);
-          if (argv[1][0] == 0 || endptr[0] != 0 || the_fd < 0)
-            die ("Invalid fd: %s", argv[1]);
-
-          /* takes ownership of fd */
-          seccomp_program_new (&the_fd);
-
-          argv += 1;
-          argc -= 1;
-        }
-      else if (strcmp (arg, "--userns") == 0)
-        {
-          int the_fd;
-          char *endptr;
-
-          if (argc < 2)
-            die ("--userns takes an argument");
-
-          if (opt_userns_fd != -1)
-            warn_only_last_option ("--userns");
-
-          the_fd = strtol (argv[1], &endptr, 10);
-          if (argv[1][0] == 0 || endptr[0] != 0 || the_fd < 0)
-            die ("Invalid fd: %s", argv[1]);
-
-          opt_userns_fd = the_fd;
-
-          argv += 1;
-          argc -= 1;
-        }
-      else if (strcmp (arg, "--userns2") == 0)
-        {
-          int the_fd;
-          char *endptr;
-
-          if (argc < 2)
-            die ("--userns2 takes an argument");
-
-          if (opt_userns2_fd != -1)
-            warn_only_last_option ("--userns2");
-
-          the_fd = strtol (argv[1], &endptr, 10);
-          if (argv[1][0] == 0 || endptr[0] != 0 || the_fd < 0)
-            die ("Invalid fd: %s", argv[1]);
-
-          opt_userns2_fd = the_fd;
-
-          argv += 1;
-          argc -= 1;
-        }
-      else if (strcmp (arg, "--pidns") == 0)
-        {
-          int the_fd;
-          char *endptr;
-
-          if (argc < 2)
-            die ("--pidns takes an argument");
-
-          if (opt_pidns_fd != -1)
-            warn_only_last_option ("--pidns");
-
-          the_fd = strtol (argv[1], &endptr, 10);
-          if (argv[1][0] == 0 || endptr[0] != 0 || the_fd < 0)
-            die ("Invalid fd: %s", argv[1]);
-
-          opt_pidns_fd = the_fd;
-
-          argv += 1;
-          argc -= 1;
-        }
-      else if (strcmp (arg, "--clearenv") == 0)
-        {
-          xclearenv ();
-        }
-      else if (strcmp (arg, "--setenv") == 0)
-        {
-          if (argc < 3)
-            die ("--setenv takes two arguments");
-
-          xsetenv (argv[1], argv[2], 1);
-
-          argv += 2;
-          argc -= 2;
-        }
-      else if (strcmp (arg, "--unsetenv") == 0)
-        {
-          if (argc < 2)
-            die ("--unsetenv takes an argument");
-
-          xunsetenv (argv[1]);
-
-          argv += 1;
-          argc -= 1;
-        }
-      else if (strcmp (arg, "--uid") == 0)
-        {
-          int the_uid;
-          char *endptr;
-
-          if (argc < 2)
-            die ("--uid takes an argument");
-
-          if (opt_sandbox_uid != (uid_t)-1)
-            warn_only_last_option ("--uid");
-
-          the_uid = strtol (argv[1], &endptr, 10);
-          if (argv[1][0] == 0 || endptr[0] != 0 || the_uid < 0)
-            die ("Invalid uid: %s", argv[1]);
-
-          opt_sandbox_uid = the_uid;
-
-          argv += 1;
-          argc -= 1;
-        }
-      else if (strcmp (arg, "--gid") == 0)
-        {
-          int the_gid;
-          char *endptr;
-
-          if (argc < 2)
-            die ("--gid takes an argument");
-
-          if (opt_sandbox_gid != (gid_t)-1)
-            warn_only_last_option ("--gid");
-
-          the_gid = strtol (argv[1], &endptr, 10);
-          if (argv[1][0] == 0 || endptr[0] != 0 || the_gid < 0)
-            die ("Invalid gid: %s", argv[1]);
-
-          opt_sandbox_gid = the_gid;
-
-          argv += 1;
-          argc -= 1;
-        }
-      else if (strcmp (arg, "--hostname") == 0)
-        {
-          if (argc < 2)
-            die ("--hostname takes an argument");
-
-          if (opt_sandbox_hostname != NULL)
-            warn_only_last_option ("--hostname");
-
-          op = setup_op_new (SETUP_SET_HOSTNAME);
-          op->dest = argv[1];
-          op->flags = NO_CREATE_DEST;
-
-          opt_sandbox_hostname = argv[1];
-
-          argv += 1;
-          argc -= 1;
-        }
-      else if (strcmp (arg, "--new-session") == 0)
-        {
-          opt_new_session = TRUE;
-        }
-      else if (strcmp (arg, "--die-with-parent") == 0)
-        {
-          opt_die_with_parent = TRUE;
-        }
-      else if (strcmp (arg, "--as-pid-1") == 0)
-        {
-          opt_as_pid_1 = TRUE;
-        }
-      else if (strcmp (arg, "--cap-add") == 0)
-        {
-          cap_value_t cap;
-          if (argc < 2)
-            die ("--cap-add takes an argument");
-
-          opt_cap_add_or_drop_used = TRUE;
-
-          if (strcasecmp (argv[1], "ALL") == 0)
-            {
-              requested_caps[0] = requested_caps[1] = 0xFFFFFFFF;
-            }
-          else
-            {
-              if (cap_from_name (argv[1], &cap) < 0)
-                die ("unknown cap: %s", argv[1]);
-
-              if (cap < 32)
-                requested_caps[0] |= CAP_TO_MASK_0 (cap);
-              else
-                requested_caps[1] |= CAP_TO_MASK_1 (cap - 32);
-            }
-
-          argv += 1;
-          argc -= 1;
-        }
-      else if (strcmp (arg, "--cap-drop") == 0)
-        {
-          cap_value_t cap;
-          if (argc < 2)
-            die ("--cap-drop takes an argument");
-
-          opt_cap_add_or_drop_used = TRUE;
-
-          if (strcasecmp (argv[1], "ALL") == 0)
-            {
-              requested_caps[0] = requested_caps[1] = 0;
-            }
-          else
-            {
-              if (cap_from_name (argv[1], &cap) < 0)
-                die ("unknown cap: %s", argv[1]);
-
-              if (cap < 32)
-                requested_caps[0] &= ~CAP_TO_MASK_0 (cap);
-              else
-                requested_caps[1] &= ~CAP_TO_MASK_1 (cap - 32);
-            }
-
-          argv += 1;
-          argc -= 1;
-        }
-      else if (strcmp (arg, "--perms") == 0)
-        {
-          unsigned long perms;
-          char *endptr = NULL;
-
-          if (argc < 2)
-            die ("--perms takes an argument");
-
-          if (next_perms != -1)
-            die ("--perms given twice for the same action");
-
-          perms = strtoul (argv[1], &endptr, 8);
-
-          if (argv[1][0] == '\0'
-              || endptr == NULL
-              || *endptr != '\0'
-              || perms > 07777)
-            die ("--perms takes an octal argument <= 07777");
-
-          next_perms = (int) perms;
-
-          argv += 1;
-          argc -= 1;
-        }
-      else if (strcmp (arg, "--size") == 0)
-        {
-          unsigned long long size;
-          char *endptr = NULL;
-
-          if (is_privileged)
-            die ("The --size option is not permitted in setuid mode");
-
-          if (argc < 2)
-            die ("--size takes an argument");
-
-          if (next_size_arg != 0)
-            die ("--size given twice for the same action");
-
-          errno = 0;  /* reset errno so we can detect ERANGE from strtoull */
-
-          size = strtoull (argv[1], &endptr, 0);
-
-          /* isdigit: Not only check that the first digit is not '\0', but
-           * simultaneously guard against negative numbers or preceding
-           * spaces. */
-          if (errno != 0  /* from strtoull */
-              || !isdigit(argv[1][0])
-              || endptr == NULL
-              || *endptr != '\0'
-              || size == 0)
-            die ("--size takes a non-zero number of bytes");
-
-          if (size > MAX_TMPFS_BYTES)
-            die ("--size (for tmpfs) is limited to %zu", MAX_TMPFS_BYTES);
-
-          next_size_arg = (size_t) size;
-
-          argv += 1;
-          argc -= 1;
-        }
-      else if (strcmp (arg, "--chmod") == 0)
-        {
-          unsigned long perms;
-          char *endptr = NULL;
-
-          if (argc < 3)
-            die ("--chmod takes two arguments");
-
-          perms = strtoul (argv[1], &endptr, 8);
-
-          if (argv[1][0] == '\0'
-              || endptr == NULL
-              || *endptr != '\0'
-              || perms > 07777)
-            die ("--chmod takes an octal argument <= 07777");
-
-          op = setup_op_new (SETUP_CHMOD);
-          op->flags = NO_CREATE_DEST;
-          op->perms = (int) perms;
-          op->dest = argv[2];
-
-          argv += 2;
-          argc -= 2;
-        }
-      else if (strcmp (arg, "--") == 0)
-        {
-          argv += 1;
-          argc -= 1;
-          break;
-        }
-      else if (*arg == '-')
-        {
-          die ("Unknown option %s", arg);
-        }
-      else
-        {
-          break;
-        }
-
-      /* If --perms was set for the current action but the current action
-       * didn't consume the setting, apparently --perms wasn't suitable for
-       * this action. */
-      if (!is_modifier_option(arg) && next_perms >= 0)
-        die ("--perms must be followed by an option that creates a file");
-
-      /* Similarly for --size. */
-      if (!is_modifier_option(arg) && next_size_arg != 0)
-        die ("--size must be followed by --tmpfs");
-
-      argv++;
-      argc--;
-    }
-
-  *argcp = argc;
-  *argvp = argv;
-}
-
-static void
-parse_args (int          *argcp,
-            const char ***argvp)
-{
-  int total_parsed_argc = *argcp;
-
-  parse_args_recurse (argcp, argvp, FALSE, &total_parsed_argc);
-}
 
 static void
 read_overflowids (void)
@@ -2622,8 +1502,7 @@ namespace_ids_write (int    fd,
 }
 
 int
-main (int    argc,
-      char **argv)
+bwrap_engine_run (bwrap_options *options)
 {
   mode_t old_umask;
   const char *base_path = NULL;
@@ -2639,16 +1518,11 @@ main (int    argc,
   struct stat sbuf;
   uint64_t val;
   int res UNUSED;
-  cleanup_free char *args_data UNUSED = NULL;
   int intermediate_pids_sockets[2] = {-1, -1};
+  size_t i;
 
-  /* Handle --version early on before we try to acquire/drop
-   * any capabilities so it works in a build environment;
-   * right now flatpak's build runs bubblewrap --version.
-   * https://github.com/projectatomic/bubblewrap/issues/185
-   */
-  if (argc == 2 && (strcmp (argv[1], "--version") == 0))
-    print_version_and_exit ();
+  opts = options;
+  ns_infos_init ();
 
   real_uid = getuid ();
   real_gid = getgid ();
@@ -2665,42 +1539,39 @@ main (int    argc,
 
   read_overflowids ();
 
-  argv0 = argv[0];
-
   if (isatty (1))
     host_tty_dev = ttyname (1);
 
-  argv++;
-  argc--;
+  if (opts->size_option_used && is_privileged)
+    die ("The --size option is not permitted in setuid mode");
 
-  if (argc <= 0)
-    usage (EXIT_FAILURE, stderr);
+  /* The environment and the SELinux file creation context were set up
+   * while parsing the command line; do it here, in the process that is
+   * going to run the sandbox. */
+  apply_env_ops ();
 
-  parse_args (&argc, (const char ***) &argv);
+  if (opts->opt_file_label != NULL && label_create_file (opts->opt_file_label))
+    die_with_error ("--file-label setup failed");
 
-  /* suck the args into a cleanup_free variable to control their lifecycle */
-  args_data = opt_args_data;
-  opt_args_data = NULL;
-
-  if ((requested_caps[0] || requested_caps[1]) && is_privileged)
+  if ((opts->requested_caps[0] || opts->requested_caps[1]) && is_privileged)
     die ("--cap-add in setuid mode can be used only by root");
 
-  if (opt_userns_block_fd != -1 && !opt_unshare_user)
+  if (opts->opt_userns_block_fd != -1 && !opts->opt_unshare_user)
     die ("--userns-block-fd requires --unshare-user");
 
-  if (opt_userns_block_fd != -1 && opt_info_fd == -1)
+  if (opts->opt_userns_block_fd != -1 && opts->opt_info_fd == -1)
     die ("--userns-block-fd requires --info-fd");
 
-  if (opt_userns_fd != -1 && opt_unshare_user)
+  if (opts->opt_userns_fd != -1 && opts->opt_unshare_user)
     die ("--userns not compatible --unshare-user");
 
-  if (opt_userns_fd != -1 && opt_unshare_user_try)
+  if (opts->opt_userns_fd != -1 && opts->opt_unshare_user_try)
     die ("--userns not compatible --unshare-user-try");
 
-  if (opt_disable_userns && !opt_unshare_user)
+  if (opts->opt_disable_userns && !opts->opt_unshare_user)
     die ("--disable-userns requires --unshare-user");
 
-  if (opt_disable_userns && opt_userns_block_fd != -1)
+  if (opts->opt_disable_userns && opts->opt_userns_block_fd != -1)
     die ("--disable-userns is not compatible with  --userns-block-fd");
 
   /* Technically using setns() is probably safe even in the privileged
@@ -2715,24 +1586,24 @@ main (int    argc,
    * able to access these namespaces anyway. So, best just not support
    * it anyway.
    */
-  if (opt_userns_fd != -1 && is_privileged)
+  if (opts->opt_userns_fd != -1 && is_privileged)
     die ("--userns doesn't work in setuid mode");
 
-  if (opt_userns2_fd != -1 && is_privileged)
+  if (opts->opt_userns2_fd != -1 && is_privileged)
     die ("--userns2 doesn't work in setuid mode");
 
   /* We have to do this if we weren't installed setuid (and we're not
    * root), so let's just DWIM */
-  if (!is_privileged && getuid () != 0 && opt_userns_fd == -1)
-    opt_unshare_user = TRUE;
+  if (!is_privileged && getuid () != 0 && opts->opt_userns_fd == -1)
+    opts->opt_unshare_user = TRUE;
 
 #ifdef ENABLE_REQUIRE_USERNS
   /* In this build option, we require userns. */
-  if (is_privileged && getuid () != 0 && opt_userns_fd == -1)
-    opt_unshare_user = TRUE;
+  if (is_privileged && getuid () != 0 && opts->opt_userns_fd == -1)
+    opts->opt_unshare_user = TRUE;
 #endif
 
-  if (opt_unshare_user_try &&
+  if (opts->opt_unshare_user_try &&
       stat ("/proc/self/ns/user", &sbuf) == 0)
     {
       bool disabled = FALSE;
@@ -2756,36 +1627,39 @@ main (int    argc,
         }
 
       /* Debian lets you disable *unprivileged* user namespaces. However this is not
-         a problem if we're privileged, and if we're not opt_unshare_user is TRUE
+         a problem if we're privileged, and if we're not opts->opt_unshare_user is TRUE
          already, and there is not much we can do, its just a non-working setup. */
 
       if (!disabled)
-        opt_unshare_user = TRUE;
+        opts->opt_unshare_user = TRUE;
     }
 
-  if (argc <= 0)
-    usage (EXIT_FAILURE, stderr);
+  if (!bwrap_options_has_command (opts))
+    {
+      bwrap_print_usage (stderr, opts->program_name);
+      exit (EXIT_FAILURE);
+    }
 
   __debug__ (("Creating root mount point\n"));
 
-  if (opt_sandbox_uid == (uid_t)-1)
-    opt_sandbox_uid = real_uid;
-  if (opt_sandbox_gid == (gid_t)-1)
-    opt_sandbox_gid = real_gid;
+  if (opts->opt_sandbox_uid == (uid_t)-1)
+    opts->opt_sandbox_uid = real_uid;
+  if (opts->opt_sandbox_gid == (gid_t)-1)
+    opts->opt_sandbox_gid = real_gid;
 
-  if (!opt_unshare_user && opt_userns_fd == -1 && opt_sandbox_uid != real_uid)
+  if (!opts->opt_unshare_user && opts->opt_userns_fd == -1 && opts->opt_sandbox_uid != real_uid)
     die ("Specifying --uid requires --unshare-user or --userns");
 
-  if (!opt_unshare_user && opt_userns_fd == -1 && opt_sandbox_gid != real_gid)
+  if (!opts->opt_unshare_user && opts->opt_userns_fd == -1 && opts->opt_sandbox_gid != real_gid)
     die ("Specifying --gid requires --unshare-user or --userns");
 
-  if (!opt_unshare_uts && opt_sandbox_hostname != NULL)
+  if (!opts->opt_unshare_uts && opts->opt_sandbox_hostname != NULL)
     die ("Specifying --hostname requires --unshare-uts");
 
-  if (opt_as_pid_1 && !opt_unshare_pid)
+  if (opts->opt_as_pid_1 && !opts->opt_unshare_pid)
     die ("Specifying --as-pid-1 requires --unshare-pid");
 
-  if (opt_as_pid_1 && lock_files != NULL)
+  if (opts->opt_as_pid_1 && opts->lock_files != NULL)
     die ("Specifying --as-pid-1 and --lock-file is not permitted");
 
   /* We need to read stuff from proc during the pivot_root dance, etc.
@@ -2804,7 +1678,7 @@ main (int    argc,
 
   __debug__ (("creating new namespace\n"));
 
-  if (opt_unshare_pid && !opt_as_pid_1)
+  if (opts->opt_unshare_pid && !opts->opt_as_pid_1)
     {
       event_fd = eventfd (0, EFD_CLOEXEC | EFD_NONBLOCK);
       if (event_fd == -1)
@@ -2815,17 +1689,17 @@ main (int    argc,
   block_sigchild ();
 
   clone_flags = SIGCHLD | CLONE_NEWNS;
-  if (opt_unshare_user)
+  if (opts->opt_unshare_user)
     clone_flags |= CLONE_NEWUSER;
-  if (opt_unshare_pid && opt_pidns_fd == -1)
+  if (opts->opt_unshare_pid && opts->opt_pidns_fd == -1)
     clone_flags |= CLONE_NEWPID;
-  if (opt_unshare_net)
+  if (opts->opt_unshare_net)
     clone_flags |= CLONE_NEWNET;
-  if (opt_unshare_ipc)
+  if (opts->opt_unshare_ipc)
     clone_flags |= CLONE_NEWIPC;
-  if (opt_unshare_uts)
+  if (opts->opt_unshare_uts)
     clone_flags |= CLONE_NEWUTS;
-  if (opt_unshare_cgroup)
+  if (opts->opt_unshare_cgroup)
     {
       if (stat ("/proc/self/ns/cgroup", &sbuf))
         {
@@ -2836,10 +1710,10 @@ main (int    argc,
         }
       clone_flags |= CLONE_NEWCGROUP;
     }
-  if (opt_unshare_cgroup_try)
+  if (opts->opt_unshare_cgroup_try)
     {
-      opt_unshare_cgroup = !stat ("/proc/self/ns/cgroup", &sbuf);
-      if (opt_unshare_cgroup)
+      opts->opt_unshare_cgroup = !stat ("/proc/self/ns/cgroup", &sbuf);
+      if (opts->opt_unshare_cgroup)
         clone_flags |= CLONE_NEWCGROUP;
     }
 
@@ -2848,7 +1722,7 @@ main (int    argc,
     die_with_error ("eventfd()");
 
   /* Track whether pre-exec setup finished if we're reporting process exit */
-  if (opt_json_status_fd != -1)
+  if (opts->opt_json_status_fd != -1)
     {
       int ret;
       ret = pipe2 (setup_finished_pipe, O_CLOEXEC);
@@ -2857,7 +1731,7 @@ main (int    argc,
     }
 
   /* Switch to the custom user ns before the clone, gets us privs in that ns (assuming its a child of the current and thus allowed) */
-  if (opt_userns_fd > 0 && setns (opt_userns_fd, CLONE_NEWUSER) != 0)
+  if (opts->opt_userns_fd > 0 && setns (opts->opt_userns_fd, CLONE_NEWUSER) != 0)
     {
       if (errno == EINVAL)
         die ("Joining the specified user namespace failed, it might not be a descendant of the current user namespace.");
@@ -2865,7 +1739,7 @@ main (int    argc,
     }
 
   /* Sometimes we have uninteresting intermediate pids during the setup, set up code to pass the real pid down */
-  if (opt_pidns_fd != -1)
+  if (opts->opt_pidns_fd != -1)
     {
       /* Mark us as a subreaper, this way we can get exit status from grandchildren */
       prctl (PR_SET_CHILD_SUBREAPER, 1, 0, 0, 0);
@@ -2875,7 +1749,7 @@ main (int    argc,
   pid = raw_clone (clone_flags, NULL);
   if (pid == -1)
     {
-      if (opt_unshare_user)
+      if (opts->opt_unshare_user)
         {
           if (errno == EINVAL)
             die ("Creating new namespace failed, likely because the kernel does not support user namespaces.  bwrap must be installed setuid on such systems.");
@@ -2889,8 +1763,8 @@ main (int    argc,
       die_with_error ("Creating new namespace failed");
     }
 
-  ns_uid = opt_sandbox_uid;
-  ns_gid = opt_sandbox_gid;
+  ns_uid = opts->opt_sandbox_uid;
+  ns_gid = opts->opt_sandbox_gid;
 
   if (pid != 0)
     {
@@ -2906,7 +1780,7 @@ main (int    argc,
       /* Discover namespace ids before we drop privileges */
       namespace_ids_read (pid);
 
-      if (is_privileged && opt_unshare_user && opt_userns_block_fd == -1)
+      if (is_privileged && opts->opt_unshare_user && opts->opt_userns_block_fd == -1)
         {
           /* We're running as euid 0, but the uid we want to map is
            * not 0. This means we're not allowed to write this from
@@ -2918,12 +1792,12 @@ main (int    argc,
            */
           write_uid_gid_map (ns_uid, real_uid,
                              ns_gid, real_gid,
-                             pid, TRUE, opt_needs_devpts);
+                             pid, TRUE, opts->opt_needs_devpts);
         }
 
       /* Initial launched process, wait for pid 1 or exec:ed command to exit */
 
-      if (opt_userns2_fd > 0 && setns (opt_userns2_fd, CLONE_NEWUSER) != 0)
+      if (opts->opt_userns2_fd > 0 && setns (opts->opt_userns2_fd, CLONE_NEWUSER) != 0)
         die_with_error ("Setting userns2 failed");
 
       /* We don't need any privileges in the launcher, drop them immediately. */
@@ -2932,27 +1806,27 @@ main (int    argc,
       /* Optionally bind our lifecycle to that of the parent */
       handle_die_with_parent ();
 
-      if (opt_info_fd != -1)
+      if (opts->opt_info_fd != -1)
         {
           cleanup_free char *output = xasprintf ("{\n    \"child-pid\": %i", pid);
-          dump_info (opt_info_fd, output, TRUE);
-          namespace_ids_write (opt_info_fd, FALSE);
-          dump_info (opt_info_fd, "\n}\n", TRUE);
-          close (opt_info_fd);
+          dump_info (opts->opt_info_fd, output, TRUE);
+          namespace_ids_write (opts->opt_info_fd, FALSE);
+          dump_info (opts->opt_info_fd, "\n}\n", TRUE);
+          close (opts->opt_info_fd);
         }
-      if (opt_json_status_fd != -1)
+      if (opts->opt_json_status_fd != -1)
         {
           cleanup_free char *output = xasprintf ("{ \"child-pid\": %i", pid);
-          dump_info (opt_json_status_fd, output, TRUE);
-          namespace_ids_write (opt_json_status_fd, TRUE);
-          dump_info (opt_json_status_fd, " }\n", TRUE);
+          dump_info (opts->opt_json_status_fd, output, TRUE);
+          namespace_ids_write (opts->opt_json_status_fd, TRUE);
+          dump_info (opts->opt_json_status_fd, " }\n", TRUE);
         }
 
-      if (opt_userns_block_fd != -1)
+      if (opts->opt_userns_block_fd != -1)
         {
           char b[1];
-          (void) TEMP_FAILURE_RETRY (read (opt_userns_block_fd, b, 1));
-          close (opt_userns_block_fd);
+          (void) TEMP_FAILURE_RETRY (read (opts->opt_userns_block_fd, b, 1));
+          close (opts->opt_userns_block_fd);
         }
 
       /* Let child run now that the uid maps are set up */
@@ -2964,16 +1838,16 @@ main (int    argc,
       return monitor_child (event_fd, pid, setup_finished_pipe[0]);
     }
 
-  if (opt_pidns_fd > 0)
+  if (opts->opt_pidns_fd > 0)
     {
-      if (setns (opt_pidns_fd, CLONE_NEWPID) != 0)
+      if (setns (opts->opt_pidns_fd, CLONE_NEWPID) != 0)
         die_with_error ("Setting pidns failed");
 
       /* fork to get the passed in pid ns */
       fork_intermediate_child ();
 
       /* We might both have specified an --pidns *and* --unshare-pid, so set up a new child pid namespace under the specified one */
-      if (opt_unshare_pid)
+      if (opts->opt_unshare_pid)
         {
           if (unshare (CLONE_NEWPID))
             die_with_error ("unshare pid ns");
@@ -3003,11 +1877,11 @@ main (int    argc,
    * sandboxed process from outside the sandbox either.
    */
 
-  if (opt_info_fd != -1)
-    close (opt_info_fd);
+  if (opts->opt_info_fd != -1)
+    close (opts->opt_info_fd);
 
-  if (opt_json_status_fd != -1)
-    close (opt_json_status_fd);
+  if (opts->opt_json_status_fd != -1)
+    close (opts->opt_json_status_fd);
 
   /* Wait for the parent to init uid/gid maps and drop caps */
   res = read (child_wait_fd, &val, 8);
@@ -3019,17 +1893,17 @@ main (int    argc,
    */
   switch_to_user_with_privs ();
 
-  if (opt_unshare_net)
+  if (opts->opt_unshare_net)
     loopback_setup (); /* Will exit if unsuccessful */
 
-  ns_uid = opt_sandbox_uid;
-  ns_gid = opt_sandbox_gid;
-  if (!is_privileged && opt_unshare_user && opt_userns_block_fd == -1)
+  ns_uid = opts->opt_sandbox_uid;
+  ns_gid = opts->opt_sandbox_gid;
+  if (!is_privileged && opts->opt_unshare_user && opts->opt_userns_block_fd == -1)
     {
       /* In the unprivileged case we have to write the uid/gid maps in
        * the child, because we have no caps in the parent */
 
-      if (opt_needs_devpts)
+      if (opts->opt_needs_devpts)
         {
           /* This is a bit hacky, but we need to first map the real uid/gid to
              0, otherwise we can't mount the devpts filesystem because root is
@@ -3117,7 +1991,7 @@ main (int    argc,
           /* Unprivileged setup process */
           drop_privs (FALSE, TRUE);
           close (privsep_sockets[0]);
-          setup_newroot (opt_unshare_pid, privsep_sockets[1]);
+          setup_newroot (opts->opt_unshare_pid, privsep_sockets[1]);
           exit (0);
         }
       else
@@ -3148,7 +2022,7 @@ main (int    argc,
     }
   else
     {
-      setup_newroot (opt_unshare_pid, -1);
+      setup_newroot (opts->opt_unshare_pid, -1);
     }
 
   close_ops_fd ();
@@ -3193,26 +2067,26 @@ main (int    argc,
         die_with_error ("chdir /");
     }
 
-  if (opt_userns2_fd > 0 && setns (opt_userns2_fd, CLONE_NEWUSER) != 0)
+  if (opts->opt_userns2_fd > 0 && setns (opts->opt_userns2_fd, CLONE_NEWUSER) != 0)
     die_with_error ("Setting userns2 failed");
 
-  if (opt_unshare_user && opt_userns_block_fd == -1 &&
-      (ns_uid != opt_sandbox_uid || ns_gid != opt_sandbox_gid ||
-       opt_disable_userns))
+  if (opts->opt_unshare_user && opts->opt_userns_block_fd == -1 &&
+      (ns_uid != opts->opt_sandbox_uid || ns_gid != opts->opt_sandbox_gid ||
+       opts->opt_disable_userns))
     {
       /* Here we create a second level userns inside the first one. This is
          used for one or more of these reasons:
 
          * The 1st level namespace has a different uid/gid than the
            requested due to requirements of beeing root in the first
-           level due for mounting devpts (opt_needs_devpts).
+           level due for mounting devpts (opts->opt_needs_devpts).
 
          * To disable user namespaces we set max_user_namespaces and then
            create the second namespace so that the sandbox cannot undo this
            change.
       */
 
-      if (opt_disable_userns)
+      if (opts->opt_disable_userns)
         {
           cleanup_fd int sysctl_fd = -1;
 
@@ -3235,12 +2109,12 @@ main (int    argc,
       drop_cap_bounding_set (FALSE);
 
       if (root_mode == ROOT_MODE_PIVOT)
-        write_uid_gid_map (opt_sandbox_uid, ns_uid,
-                           opt_sandbox_gid, ns_gid,
+        write_uid_gid_map (opts->opt_sandbox_uid, ns_uid,
+                           opts->opt_sandbox_gid, ns_gid,
                            -1, FALSE, FALSE);
     }
 
-  if (opt_disable_userns || opt_assert_userns_disabled)
+  if (opts->opt_disable_userns || opts->opt_assert_userns_disabled)
     {
       /* Verify that we can't make a new userns again */
       res = unshare (CLONE_NEWUSER);
@@ -3263,28 +2137,41 @@ main (int    argc,
   /* All privileged ops are done now, so drop caps we don't need */
   drop_privs (!is_privileged, TRUE);
 
-  if (opt_block_fd != -1)
+  if (opts->opt_block_fd != -1)
     {
       char b[1];
-      (void) TEMP_FAILURE_RETRY (read (opt_block_fd, b, 1));
-      close (opt_block_fd);
+      (void) TEMP_FAILURE_RETRY (read (opts->opt_block_fd, b, 1));
+      close (opts->opt_block_fd);
     }
 
-  if (opt_seccomp_fd != -1)
+  if (opts->opt_seccomp_fd != -1)
     {
-      assert (seccomp_programs == NULL);
+      char *error = NULL;
+
+      assert (opts->seccomp_programs == NULL);
       /* takes ownership of fd */
-      seccomp_program_new (&opt_seccomp_fd);
+      if (bwrap_options_seccomp_load (opts, &opts->opt_seccomp_fd, &error) != 0)
+        die ("%s", error);
+    }
+
+  for (i = 0; i < opts->n_add_seccomp_fds; i++)
+    {
+      char *error = NULL;
+      int seccomp_fd = opts->add_seccomp_fds[i];
+
+      /* takes ownership of fd */
+      if (bwrap_options_seccomp_load (opts, &seccomp_fd, &error) != 0)
+        die ("%s", error);
     }
 
   umask (old_umask);
 
   new_cwd = "/";
-  if (opt_chdir_path)
+  if (opts->opt_chdir_path)
     {
-      if (chdir (opt_chdir_path))
-        die_with_error ("Can't chdir to %s", opt_chdir_path);
-      new_cwd = opt_chdir_path;
+      if (chdir (opts->opt_chdir_path))
+        die_with_error ("Can't chdir to %s", opts->opt_chdir_path);
+      new_cwd = opts->opt_chdir_path;
     }
   else if (chdir (old_cwd) == 0)
     {
@@ -3302,16 +2189,16 @@ main (int    argc,
   xsetenv ("PWD", new_cwd, 1);
   free (old_cwd);
 
-  if (opt_new_session &&
+  if (opts->opt_new_session &&
       setsid () == (pid_t) -1)
     die_with_error ("setsid");
 
-  if (label_exec (opt_exec_label) == -1)
-    die_with_error ("label_exec %s", argv[0]);
+  if (label_exec (opts->opt_exec_label) == -1)
+    die_with_error ("label_exec %s", opts->command_argv[0]);
 
   __debug__ (("forking for child\n"));
 
-  if (!opt_as_pid_1 && (opt_unshare_pid || lock_files != NULL || opt_sync_fd != -1))
+  if (!opts->opt_as_pid_1 && (opts->opt_unshare_pid || opts->lock_files != NULL || opts->opt_sync_fd != -1))
     {
       /* We have to have a pid 1 in the pid namespace, because
        * otherwise we'll get a bunch of zombies as nothing reaps
@@ -3329,7 +2216,7 @@ main (int    argc,
 
           /* Close fds in pid 1, except stdio and optionally event_fd
              (for syncing pid 2 lifetime with monitor_child) and
-             opt_sync_fd (for syncing sandbox lifetime with outside
+             opts->opt_sync_fd (for syncing sandbox lifetime with outside
              process).
              Any other fds will been passed on to the child though. */
           {
@@ -3337,8 +2224,8 @@ main (int    argc,
             int j = 0;
             if (event_fd != -1)
               dont_close[j++] = event_fd;
-            if (opt_sync_fd != -1)
-              dont_close[j++] = opt_sync_fd;
+            if (opts->opt_sync_fd != -1)
+              dont_close[j++] = opts->opt_sync_fd;
             dont_close[j++] = -1;
             fdwalk (proc_fd, close_extra_fds, dont_close);
           }
@@ -3347,17 +2234,17 @@ main (int    argc,
         }
     }
 
-  __debug__ (("launch executable %s\n", argv[0]));
+  __debug__ (("launch executable %s\n", opts->command_argv[0]));
 
   if (proc_fd != -1)
     close (proc_fd);
 
   /* If we are using --as-pid-1 leak the sync fd into the sandbox.
      --sync-fd will still work unless the container process doesn't close this file.  */
-  if (!opt_as_pid_1)
+  if (!opts->opt_as_pid_1)
     {
-      if (opt_sync_fd != -1)
-        close (opt_sync_fd);
+      if (opts->opt_sync_fd != -1)
+        close (opts->opt_sync_fd);
     }
 
   /* We want sigchild in the child */
@@ -3381,7 +2268,7 @@ main (int    argc,
          we don't want to error out here */
     }
 
-  if (execvp (argv[0], argv) == -1)
+  if (execvp (opts->command_argv[0], opts->command_argv) == -1)
     {
       if (setup_finished_pipe[1] != -1)
         {
@@ -3392,7 +2279,7 @@ main (int    argc,
           /* Ignore res, if e.g. the parent died and closed setup_finished_pipe[0]
              we don't want to error out here */
         }
-      die_with_error ("execvp %s", argv[0]);
+      die_with_error ("execvp %s", opts->command_argv[0]);
     }
 
   return 0;

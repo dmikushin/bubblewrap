@@ -1,0 +1,263 @@
+/* bubblewrap public C API
+ * Copyright (C) 2016 Alexander Larsson
+ * SPDX-License-Identifier: LGPL-2.0-or-later
+ *
+ * This library is free software; you can redistribute it and/or
+ * modify it under the terms of the GNU Lesser General Public
+ * License as published by the Free Software Foundation; either
+ * version 2 of the License, or (at your option) any later version.
+ *
+ * This library is distributed in the hope that it will be useful,
+ * but WITHOUT ANY WARRANTY; without even the implied warranty of
+ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the GNU
+ * Lesser General Public License for more details.
+ *
+ * You should have received a copy of the GNU Lesser General Public
+ * License along with this library. If not, see <http://www.gnu.org/licenses/>.
+ */
+
+#ifndef BWRAP_H
+#define BWRAP_H
+
+#include <stdbool.h>
+#include <stdio.h>
+#include <sys/types.h>
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+/* An opaque description of a sandbox: namespaces, mounts, environment,
+ * the command to run and the file descriptors to interact with it.
+ *
+ * Every setter copies the strings and file descriptors it is given (the
+ * file descriptors themselves are not duplicated; ownership stays with
+ * the caller, except where an option is documented as taking ownership).
+ *
+ * Every function returning int returns 0 on success and -1 on failure;
+ * on failure a malloc()ed message is stored in *error (when error is
+ * not NULL) and must be released with free(). Nothing in this API
+ * terminates the calling process. */
+typedef struct bwrap_options bwrap_options;
+
+/* Called for non-fatal diagnostics. The default handler writes
+ * "bwrap: <message>\n" to stderr. */
+typedef void (*bwrap_warn_fn) (const char *message,
+                               void       *user_data);
+
+/* Flags for bwrap_options_unshare(). BWRAP_UNSHARE_ALL is equivalent to
+ * --unshare-all: the "try" variants of user and cgroup, plus ipc, pid,
+ * uts and net. */
+enum {
+  BWRAP_UNSHARE_USER       = 1 << 0,
+  BWRAP_UNSHARE_USER_TRY   = 1 << 1,
+  BWRAP_UNSHARE_PID        = 1 << 2,
+  BWRAP_UNSHARE_IPC        = 1 << 3,
+  BWRAP_UNSHARE_NET        = 1 << 4,
+  BWRAP_UNSHARE_UTS        = 1 << 5,
+  BWRAP_UNSHARE_CGROUP     = 1 << 6,
+  BWRAP_UNSHARE_CGROUP_TRY = 1 << 7,
+  BWRAP_UNSHARE_ALL        = (1 << 1) | (1 << 2) | (1 << 3) | (1 << 4) |
+                             (1 << 5) | (1 << 7),
+  /* Keeps the network namespace; only meaningful together with
+   * BWRAP_UNSHARE_ALL. */
+  BWRAP_SHARE_NET          = 1 << 8,
+};
+
+/* Lifetime */
+bwrap_options *bwrap_options_new (void);
+void           bwrap_options_free (bwrap_options *opts);
+void           bwrap_options_set_warn_handler (bwrap_options *opts,
+                                               bwrap_warn_fn  handler,
+                                               void          *user_data);
+
+/* Version and usage, as printed by the command line tool */
+const char *bwrap_version_string (void);
+void        bwrap_print_usage (FILE       *out,
+                               const char *program_name);
+
+/* Parsing. bwrap_options_parse_argv() consumes the leading options of
+ * argv and stores everything from the first non-option argument (or
+ * after "--") as the command to run. */
+int bwrap_options_set_program_name (bwrap_options   *opts,
+                                    const char      *argv0,
+                                    char           **error);
+int bwrap_options_parse_argv (bwrap_options    *opts,
+                              int               argc,
+                              const char *const argv[],
+                              char            **error);
+int bwrap_options_parse_args_fd (bwrap_options *opts,
+                                 int            fd,
+                                 char         **error);
+int bwrap_options_set_command (bwrap_options    *opts,
+                               int               argc,
+                               const char *const argv[],
+                               char            **error);
+
+/* Whether --help or --version was seen while parsing */
+bool bwrap_options_help_requested (const bwrap_options *opts);
+bool bwrap_options_version_requested (const bwrap_options *opts);
+bool bwrap_options_has_command (const bwrap_options *opts);
+
+/* Namespaces and identity */
+int bwrap_options_unshare (bwrap_options *opts,
+                           unsigned       flags,
+                           char         **error);
+int bwrap_options_set_userns_fd (bwrap_options *opts,
+                                 int            fd,
+                                 char         **error);
+int bwrap_options_set_userns2_fd (bwrap_options *opts,
+                                  int            fd,
+                                  char         **error);
+int bwrap_options_set_pidns_fd (bwrap_options *opts,
+                                int            fd,
+                                char         **error);
+int bwrap_options_disable_userns (bwrap_options *opts,
+                                  char         **error);
+int bwrap_options_assert_userns_disabled (bwrap_options *opts,
+                                          char         **error);
+int bwrap_options_set_uid (bwrap_options *opts,
+                           uid_t          uid,
+                           char         **error);
+int bwrap_options_set_gid (bwrap_options *opts,
+                           gid_t          gid,
+                           char         **error);
+int bwrap_options_set_hostname (bwrap_options *opts,
+                                const char   *hostname,
+                                char         **error);
+int bwrap_options_set_chdir (bwrap_options *opts,
+                             const char   *path,
+                             char         **error);
+
+/* Environment. The operations are recorded in the order they are given
+ * and applied inside the sandbox, never in the calling process. */
+int bwrap_options_clearenv (bwrap_options *opts,
+                            char         **error);
+int bwrap_options_setenv (bwrap_options *opts,
+                          const char   *name,
+                          const char   *value,
+                          char         **error);
+int bwrap_options_unsetenv (bwrap_options *opts,
+                            const char   *name,
+                            char         **error);
+
+/* Mounts and filesystem setup */
+int bwrap_options_bind (bwrap_options *opts,
+                        const char   *source,
+                        const char   *dest,
+                        int           try,
+                        char         **error);
+int bwrap_options_ro_bind (bwrap_options *opts,
+                           const char   *source,
+                           const char   *dest,
+                           int           try,
+                           char         **error);
+int bwrap_options_dev_bind (bwrap_options *opts,
+                            const char   *source,
+                            const char   *dest,
+                            int           try,
+                            char         **error);
+int bwrap_options_remount_ro (bwrap_options *opts,
+                              const char   *dest,
+                              char         **error);
+int bwrap_options_proc (bwrap_options *opts,
+                        const char   *dest,
+                        char         **error);
+int bwrap_options_dev (bwrap_options *opts,
+                       const char   *dest,
+                       char         **error);
+int bwrap_options_tmpfs (bwrap_options *opts,
+                         const char   *dest,
+                         char         **error);
+int bwrap_options_mqueue (bwrap_options *opts,
+                          const char   *dest,
+                          char         **error);
+int bwrap_options_dir (bwrap_options *opts,
+                       const char   *dest,
+                       char         **error);
+int bwrap_options_file (bwrap_options *opts,
+                        int            fd,
+                        const char   *dest,
+                        char         **error);
+int bwrap_options_bind_data (bwrap_options *opts,
+                             int            fd,
+                             const char   *dest,
+                             char         **error);
+int bwrap_options_ro_bind_data (bwrap_options *opts,
+                                int            fd,
+                                const char   *dest,
+                                char         **error);
+int bwrap_options_symlink (bwrap_options *opts,
+                           const char   *target,
+                           const char   *dest,
+                           char         **error);
+int bwrap_options_chmod (bwrap_options *opts,
+                         unsigned       perms,
+                         const char   *path,
+                         char         **error);
+/* Modifiers for the next operation that creates a file or a tmpfs */
+int bwrap_options_next_perms (bwrap_options *opts,
+                              unsigned       octal_perms,
+                              char         **error);
+int bwrap_options_next_size (bwrap_options *opts,
+                             size_t         bytes,
+                             char         **error);
+
+/* Labels, capabilities and lifecycle */
+int bwrap_options_set_exec_label (bwrap_options *opts,
+                                  const char   *label,
+                                  char         **error);
+int bwrap_options_set_file_label (bwrap_options *opts,
+                                  const char   *label,
+                                  char         **error);
+int bwrap_options_cap_add (bwrap_options *opts,
+                           const char   *cap_name,
+                           char         **error);
+int bwrap_options_cap_drop (bwrap_options *opts,
+                            const char   *cap_name,
+                            char         **error);
+int bwrap_options_lock_file (bwrap_options *opts,
+                             const char   *dest,
+                             char         **error);
+int bwrap_options_new_session (bwrap_options *opts,
+                               char         **error);
+int bwrap_options_die_with_parent (bwrap_options *opts,
+                                   char         **error);
+int bwrap_options_as_pid_1 (bwrap_options *opts,
+                            char         **error);
+
+/* File descriptors used to interact with the sandbox */
+int bwrap_options_set_sync_fd (bwrap_options *opts,
+                               int            fd,
+                               char         **error);
+int bwrap_options_set_block_fd (bwrap_options *opts,
+                                int            fd,
+                                char         **error);
+int bwrap_options_set_userns_block_fd (bwrap_options *opts,
+                                       int            fd,
+                                       char         **error);
+int bwrap_options_set_info_fd (bwrap_options *opts,
+                               int            fd,
+                               char         **error);
+int bwrap_options_set_json_status_fd (bwrap_options *opts,
+                                      int            fd,
+                                      char         **error);
+int bwrap_options_seccomp_fd (bwrap_options *opts,
+                              int            fd,
+                              char         **error);
+int bwrap_options_add_seccomp_fd (bwrap_options *opts,
+                                  int            fd,
+                                  char         **error);
+
+/* Runs the sandbox in the calling process: it becomes the supervisor of
+ * the sandbox, closes every file descriptor it does not need, blocks
+ * SIGCHLD and returns the exit status of the sandbox. Errors are fatal
+ * and terminate the process, so this must only be called from a process
+ * dedicated to running the sandbox. */
+int bwrap_engine_run (bwrap_options *opts);
+
+#ifdef __cplusplus
+}
+#endif
+
+#endif /* BWRAP_H */

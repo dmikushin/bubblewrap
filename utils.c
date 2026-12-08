@@ -81,18 +81,27 @@ die (const char *format, ...)
   exit (1);
 }
 
-void
-die_unless_label_valid (UNUSED const char *label)
+int
+label_validate (UNUSED const char *label,
+                char             **error)
 {
 #ifdef HAVE_SELINUX
   if (is_selinux_enabled () == 1)
     {
       if (security_check_context (label) < 0)
-        die_with_error ("invalid label %s", label);
-      return;
+        {
+          int errsv = errno;
+
+          if (error != NULL)
+            *error = xasprintf ("invalid label %s: %s", label, strerror (errsv));
+          return -1;
+        }
+      return 0;
     }
 #endif
-  die ("labeling not supported on this system");
+  if (error != NULL)
+    *error = xstrdup ("labeling not supported on this system");
+  return -1;
 }
 
 void

@@ -24,6 +24,7 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <stdarg.h>
+#include <stdbool.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -43,7 +44,6 @@
 
 #define TRUE 1
 #define FALSE 0
-typedef int bool;
 
 #define PIPE_READ_END 0
 #define PIPE_WRITE_END 1
@@ -59,7 +59,10 @@ void  die_with_error (const char *format,
 void  die (const char *format,
            ...) __attribute__((__noreturn__)) __attribute__((format (printf, 1, 2)));
 void  die_oom (void) __attribute__((__noreturn__));
-void  die_unless_label_valid (const char *label);
+/* Returns 0 if the SELinux label can be used on this system, or -1 with
+ * a malloc()ed message in *error. */
+int   label_validate (const char *label,
+                      char      **error);
 
 void  fork_intermediate_child (void);
 
