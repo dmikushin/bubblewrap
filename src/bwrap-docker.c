@@ -90,6 +90,24 @@ url_encode (const char *value)
   return out;
 }
 
+/* Whether two paths are the same socket: a symlink to the default socket is
+ * the default socket, and a different socket is a different daemon. */
+static bool
+same_socket (const char *a,
+             const char *b)
+{
+  struct stat info_a;
+  struct stat info_b;
+
+  if (stat (a, &info_a) != 0 || stat (b, &info_b) != 0)
+    return false;
+
+  if (!S_ISSOCK (info_a.st_mode) || !S_ISSOCK (info_b.st_mode))
+    return false;
+
+  return info_a.st_dev == info_b.st_dev && info_a.st_ino == info_b.st_ino;
+}
+
 /* The socket of the daemon to talk to. DOCKER_HOST selects it; anything but
  * a unix socket is refused rather than quietly answered from the default
  * daemon, which is not the one the caller asked for. */
@@ -613,6 +631,7 @@ remove_socket_dir (const char *dir,
 /* Runs docker with the given arguments and returns its standard output. */
 static int
 docker_capture (const char *const *argv,
+                const char        *command,
                 char             **output,
                 char             **error)
 {
@@ -627,11 +646,31 @@ docker_capture (const char *const *argv,
   int status = 0;
   int exec_errno = 0;
   ssize_t got;
+  struct pollfd fds[2];
+  int open_fds = 2;
 
-  if (pipe2 (out_pipe, O_CLOEXEC) != 0 ||
-      pipe2 (err_pipe, O_CLOEXEC) != 0 ||
-      pipe2 (exec_pipe, O_CLOEXEC) != 0)
+  out_pipe[0] = out_pipe[1] = -1;
+  err_pipe[0] = err_pipe[1] = -1;
+  exec_pipe[0] = exec_pipe[1] = -1;
+
+  if (pipe2 (out_pipe, O_CLOEXEC) != 0)
     return set_error (error, "pipe2: %s", strerror (errno));
+
+  if (pipe2 (err_pipe, O_CLOEXEC) != 0)
+    {
+      close (out_pipe[0]);
+      close (out_pipe[1]);
+      return set_error (error, "pipe2: %s", strerror (errno));
+    }
+
+  if (pipe2 (exec_pipe, O_CLOEXEC) != 0)
+    {
+      close (out_pipe[0]);
+      close (out_pipe[1]);
+      close (err_pipe[0]);
+      close (err_pipe[1]);
+      return set_error (error, "pipe2: %s", strerror (errno));
+    }
 
   child = fork ();
   if (child == -1)
@@ -671,41 +710,78 @@ docker_capture (const char *const *argv,
   got = read (exec_pipe[0], &exec_errno, sizeof (exec_errno));
   close (exec_pipe[0]);
 
-  for (;;)
+  /* Both pipes are drained in one loop: a child that fills the stderr pipe
+   * while its stdout is still open would block forever if we read one to
+   * EOF first. */
+  fds[0].fd = out_pipe[0];
+  fds[0].events = POLLIN;
+  fds[1].fd = err_pipe[0];
+  fds[1].events = POLLIN;
+
+  while (open_fds > 0)
     {
-      char chunk[4096];
+      int ready;
+      int i;
 
-      got = read (out_pipe[0], chunk, sizeof (chunk));
-      if (got == -1 && errno == EINTR)
-        continue;
-      if (got <= 0)
-        break;
+      ready = poll (fds, 2, -1);
+      if (ready == -1)
+        {
+          if (errno == EINTR)
+            continue;
+          break;
+        }
 
-      buffer = xrealloc (buffer, used + (size_t) got + 1);
-      memcpy (buffer + used, chunk, (size_t) got);
-      used += (size_t) got;
-      buffer[used] = '\0';
+      for (i = 0; i < 2; i++)
+        {
+          char chunk[4096];
+          char **target;
+          size_t *target_used;
+
+          if (fds[i].fd == -1 || fds[i].revents == 0)
+            continue;
+
+          if (i == 0)
+            {
+              target = &buffer;
+              target_used = &used;
+            }
+          else
+            {
+              target = &diagnostics;
+              target_used = &diagnostics_used;
+            }
+
+          got = read (fds[i].fd, chunk, sizeof (chunk));
+          if (got == -1)
+            {
+              if (errno == EINTR)
+                continue;
+
+              close (fds[i].fd);
+              fds[i].fd = -1;
+              open_fds--;
+              continue;
+            }
+
+          if (got == 0)
+            {
+              close (fds[i].fd);
+              fds[i].fd = -1;
+              open_fds--;
+              continue;
+            }
+
+          *target = xrealloc (*target, *target_used + (size_t) got + 1);
+          memcpy (*target + *target_used, chunk, (size_t) got);
+          *target_used += (size_t) got;
+          (*target)[*target_used] = '\0';
+        }
     }
 
-  close (out_pipe[0]);
-
-  for (;;)
-    {
-      char chunk[4096];
-
-      got = read (err_pipe[0], chunk, sizeof (chunk));
-      if (got == -1 && errno == EINTR)
-        continue;
-      if (got <= 0)
-        break;
-
-      diagnostics = xrealloc (diagnostics, diagnostics_used + (size_t) got + 1);
-      memcpy (diagnostics + diagnostics_used, chunk, (size_t) got);
-      diagnostics_used += (size_t) got;
-      diagnostics[diagnostics_used] = '\0';
-    }
-
-  close (err_pipe[0]);
+  if (fds[0].fd != -1)
+    close (fds[0].fd);
+  if (fds[1].fd != -1)
+    close (fds[1].fd);
 
   while (waitpid (child, &status, 0) == -1 && errno == EINTR)
     ;
@@ -724,12 +800,16 @@ docker_capture (const char *const *argv,
         diagnostics[--diagnostics_used] = '\0';
 
       if (diagnostics != NULL && diagnostics[0] != '\0')
-        return set_error (error, "docker %s %s failed: %s", argv[3], argv[4],
-                          diagnostics);
+        return set_error (error, "docker %s failed: %s", command, diagnostics);
 
-      return set_error (error, "docker %s %s failed with status %d", argv[3],
-                        argv[4], WEXITSTATUS (status));
+      return set_error (error, "docker %s failed with status %d", command,
+                        WEXITSTATUS (status));
     }
+
+  /* A command that succeeded and printed nothing still has to give the
+   * caller something to read. */
+  if (buffer == NULL)
+    buffer = xstrdup ("");
 
   *output = buffer;
   buffer = NULL;
@@ -832,7 +912,7 @@ image_env (const char  *reference,
   argv[2] = host;
   argv[7] = reference;
 
-  if (docker_capture (argv, &answer, error) != 0)
+  if (docker_capture (argv, "image inspect", &answer, error) != 0)
     return -1;
 
   cursor = answer;
@@ -987,9 +1067,6 @@ bwrap_docker_resolve_layers (const char *reference,
     return set_error (error, "the layer broker %s is not executable: %s",
                       broker, strerror (errno));
 
-  if (snapshotter == NULL || snapshotter[0] == '\0')
-    snapshotter = SNAPSHOTTER_DEFAULT;
-
   if (check_docker (reference, error) != 0)
     return -1;
 
@@ -1001,13 +1078,18 @@ bwrap_docker_resolve_layers (const char *reference,
   /* The layers are read from the containerd store of this machine. Another
    * daemon - a rootless one, say - keeps its snapshots elsewhere, and
    * reading the system store for it would either fail or, worse, compose
-   * layers of a different image. */
-  if (snapshotter == NULL && strcmp (daemon_socket, "/var/run/docker.sock") != 0)
+   * layers of a different image. The variable has to be consulted before
+   * the default is applied, or the check could never fire. */
+  if ((snapshotter == NULL || snapshotter[0] == '\0') &&
+      !same_socket (daemon_socket, "/var/run/docker.sock"))
     return set_error (error,
                       "the daemon socket is %s and not the default /var/run/docker.sock, "
                       "so its snapshots are not the ones this build reads; "
                       "set BWRAP_DOCKER_SNAPSHOTTER to the snapshot directory of that daemon",
                       daemon_socket);
+
+  if (snapshotter == NULL || snapshotter[0] == '\0')
+    snapshotter = SNAPSHOTTER_DEFAULT;
 
   if (image_diff_ids (reference, &diff_ids, &n_diff_ids, error) != 0)
     return -1;

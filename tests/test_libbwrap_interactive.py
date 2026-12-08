@@ -90,14 +90,16 @@ class FakeListener:
 
 
 def private_key_directories():
-    """Where the module may put a temporary host key, in the order it tries
-    them."""
-    directories = []
+    """Where the module may put a temporary host key. With XDG_RUNTIME_DIR
+    set to a tmpfs - which is what this test does - that is the only
+    directory it uses, so watching the shared /run/user directory as well
+    would only pick up directories of other tests."""
     runtime_dir = os.environ.get("XDG_RUNTIME_DIR")
-    if runtime_dir:
-        directories.append(runtime_dir)
-    directories.append("/run/user/%d" % os.getuid())
-    return [d for d in directories if os.path.isdir(d)]
+    if runtime_dir and os.path.isdir(runtime_dir):
+        return [runtime_dir]
+
+    return [d for d in ("/run/user/%d" % os.getuid(), "/dev/shm")
+            if os.path.isdir(d)]
 
 
 class InteractiveSandboxTest(unittest.TestCase):
@@ -110,8 +112,11 @@ class InteractiveSandboxTest(unittest.TestCase):
         # shared XDG_RUNTIME_DIR while it runs, and this test watches that
         # directory; it gets one of its own.
         cls.saved_runtime_dir = os.environ.get("XDG_RUNTIME_DIR")
+        # /dev/shm is a tmpfs: the module refuses a runtime directory on a
+        # persistent file system, because the private key must not reach a
+        # disk.
         cls.runtime_dir = tempfile.mkdtemp(prefix="bwrap-pytest-runtime.",
-                                           dir="/var/tmp")
+                                           dir="/dev/shm")
         os.environ["XDG_RUNTIME_DIR"] = cls.runtime_dir
 
         cls.tmpdir = tempfile.mkdtemp(prefix="bwrap-pytest-ssh.", dir="/var/tmp")

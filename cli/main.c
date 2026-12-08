@@ -76,15 +76,20 @@ docker_option (const char        *option,
       value = args[0];
       *consumed = 1;
     }
-  else if (strncmp (option, "--docker-image=", 15) == 0)
+  else if (strncmp (option, "--docker-image=", 15) == 0 ||
+           strncmp (option, "--docker-writable=", 18) == 0)
     {
-      value = option + 15;
+      value = strchr (option, '=') + 1;
       *consumed = 0;
-    }
-  else if (strncmp (option, "--docker-writable=", 18) == 0)
-    {
-      value = option + 18;
-      *consumed = 0;
+
+      if (value[0] == '-')
+        {
+          if (error != NULL)
+            *error = xasprintf ("%.*s takes an argument",
+                                (int) (strchr (option, '=') - option), option);
+
+          return -1;
+        }
     }
   else
     return 1; /* not ours: the parser reports it as unknown */

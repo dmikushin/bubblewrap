@@ -68,8 +68,12 @@ if docker run --rm --entrypoint /bin/sh "$IMAGE" -c 'echo probe > /bwrap-commit-
     docker exec "$CONTAINER" sh -c 'echo committed > /bwrap-commit-marker'
     # A commit that hangs must not hang the suite: bound it, and leave the
     # container to the cleanup trap.
-    if ! timeout 300 docker commit "$CONTAINER" "$TAG" >/dev/null; then
-        echo "SKIP: docker commit did not finish within 300 s"
+    if ! timeout 120 docker commit "$CONTAINER" "$TAG" >/dev/null; then
+        # A commit that is interrupted can leave the container paused; take
+        # it down before the test gives up.
+        docker unpause "$CONTAINER" >/dev/null 2>&1 || true
+        docker rm -f "$CONTAINER" >/dev/null 2>&1 || true
+        echo "SKIP: docker commit did not finish within 120 s"
         exit 77
     fi
 

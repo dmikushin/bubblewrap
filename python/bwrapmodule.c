@@ -36,6 +36,12 @@
 #include <sys/socket.h>
 #include <sys/mman.h>
 #include <sys/stat.h>
+#include <sys/vfs.h>
+
+/* The magic of a tmpfs mount, which <sys/vfs.h> does not always define. */
+#ifndef TMPFS_MAGIC
+#define TMPFS_MAGIC 0x01021994
+#endif
 #include <sys/syscall.h>
 #include <sys/types.h>
 #include <sys/wait.h>
@@ -2235,33 +2241,43 @@ parent_dir (const char *path)
   return parent;
 }
 
-/* Where the host key is generated: the per-user runtime directory, which is
- * normally a tmpfs, so that the key never touches a persistent file system
- * even for the moment before it is read into a descriptor. */
+/* Whether path is a directory on a tmpfs. */
+static bool
+is_tmpfs_directory (const char *path)
+{
+  struct statfs info;
+
+  if (statfs (path, &info) != 0)
+    return false;
+
+  return (unsigned long) info.f_type == (unsigned long) TMPFS_MAGIC;
+}
+
+/* Where the host key is generated: a per-user directory on a tmpfs, so that
+ * the key never touches a persistent file system even for the moment before
+ * it is read into a descriptor. */
 static char *
 choose_key_parent (const char *Py_UNUSED (workspace))
 {
   const char *runtime_dir = getenv ("XDG_RUNTIME_DIR");
-  struct stat info;
   char path[64];
 
-  if (runtime_dir != NULL && runtime_dir[0] == '/' &&
-      stat (runtime_dir, &info) == 0 && S_ISDIR (info.st_mode))
+  /* A directory on a tmpfs only: the private key must not reach a
+   * persistent file system, however briefly, so a runtime directory that
+   * happens to live on a disk is not good enough. */
+  if (runtime_dir != NULL && is_tmpfs_directory (runtime_dir))
     return strdup (runtime_dir);
 
   snprintf (path, sizeof (path), "/run/user/%u", (unsigned) getuid ());
-  if (stat (path, &info) == 0 && S_ISDIR (info.st_mode))
+  if (is_tmpfs_directory (path))
     return strdup (path);
 
-  if (stat ("/dev/shm", &info) == 0 && S_ISDIR (info.st_mode))
+  if (is_tmpfs_directory ("/dev/shm"))
     return strdup ("/dev/shm");
 
-  /* No runtime directory means the private key would be written to a
-   * persistent file system, however briefly. Refuse instead. */
   PyErr_Format (PyExc_OSError,
-                "no private directory for the host key: tried $XDG_RUNTIME_DIR (%s), "
-                "/run/user/%u and /dev/shm; set XDG_RUNTIME_DIR to a directory on "
-                "a tmpfs",
+                "no directory on a tmpfs for the host key: tried $XDG_RUNTIME_DIR (%s), "
+                "/run/user/%u and /dev/shm; set XDG_RUNTIME_DIR to a directory on a tmpfs",
                 runtime_dir != NULL ? runtime_dir : "unset", (unsigned) getuid ());
   return NULL;
 }
