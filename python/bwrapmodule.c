@@ -2934,10 +2934,19 @@ interactive_start (const char *public_key,
       cleanup_free char *known_hosts = xasprintf ("%s/known_hosts", client_keys_dir);
       FILE *hosts = fopen (known_hosts, "w");
 
-      if (hosts != NULL)
+      if (hosts == NULL)
         {
-          fprintf (hosts, "[127.0.0.1]:%d %s\n", port, host_public_key);
-          fclose (hosts);
+          /* A command that pins a file we could not write can never
+           * connect; say so instead of handing it back. */
+          PyErr_SetFromErrnoWithFilename (PyExc_OSError, known_hosts);
+          goto fail;
+        }
+
+      fprintf (hosts, "[127.0.0.1]:%d %s\n", port, host_public_key);
+      if (fclose (hosts) != 0)
+        {
+          PyErr_SetFromErrnoWithFilename (PyExc_OSError, known_hosts);
+          goto fail;
         }
 
       connect_command = xasprintf ("ssh -i %s -o StrictHostKeyChecking=yes"
@@ -2971,7 +2980,7 @@ interactive_start (const char *public_key,
   return result;
 
 fail:
-  if (pid > 0 && result == NULL)
+  if (pid > 0)
     {
       /* The sandbox was started but could not be handed back: take it down
        * and reap it, so that no supervisor is left behind. */

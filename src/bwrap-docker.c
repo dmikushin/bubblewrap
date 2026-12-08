@@ -15,6 +15,7 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <grp.h>
+#include <pwd.h>
 #include <poll.h>
 #include <signal.h>
 #include <stdarg.h>
@@ -68,38 +69,6 @@ set_error (char      **error,
   return -1;
 }
 
-/* The reference as containerd records it: fully qualified. */
-static char *
-qualify_reference (const char *reference)
-{
-  const char *slash = strchr (reference, '/');
-
-  if (strstr (reference, "@sha256:") != NULL || strchr (reference, '@') != NULL)
-    return strdup (reference);
-
-  if (slash == NULL)
-    return strconcat ("docker.io/library/", reference);
-
-  {
-    char *first = strndup (reference, (size_t) (slash - reference));
-
-    if (first == NULL)
-      return NULL;
-
-    if (strchr (first, '.') == NULL && strchr (first, ':') == NULL)
-      {
-        char *qualified = strconcat ("docker.io/", reference);
-
-        free (first);
-        return qualified;
-      }
-
-    free (first);
-  }
-
-  return strdup (reference);
-}
-
 static char *
 url_encode (const char *value)
 {
@@ -121,15 +90,31 @@ url_encode (const char *value)
   return out;
 }
 
-static const char *
-docker_socket_path (void)
+/* The socket of the daemon to talk to. DOCKER_HOST selects it; anything but
+ * a unix socket is refused rather than quietly answered from the default
+ * daemon, which is not the one the caller asked for. */
+static int
+docker_socket_path (const char **path,
+                    char       **error)
 {
   const char *host = getenv ("DOCKER_HOST");
 
-  if (host != NULL && strncmp (host, "unix://", 7) == 0 && host[7] != '\0')
-    return host + 7;
+  if (host == NULL || host[0] == '\0')
+    {
+      *path = DOCKER_SOCKET_DEFAULT;
+      return 0;
+    }
 
-  return DOCKER_SOCKET_DEFAULT;
+  if (strncmp (host, "unix://", 7) == 0 && host[7] != '\0')
+    {
+      *path = host + 7;
+      return 0;
+    }
+
+  return set_error (error,
+                    "DOCKER_HOST is set to \"%s\", and only unix:// sockets are "
+                    "supported; %s was not contacted",
+                    host, DOCKER_SOCKET_DEFAULT);
 }
 
 static int
@@ -165,18 +150,38 @@ in_group (gid_t gid)
  * with a message in *error. Every request gets a connection of its own:
  * the daemon closes the connection after answering, and a second write to
  * it would raise SIGPIPE. */
+static int docker_request_full (const char *method,
+                                const char *path,
+                                const char *body,
+                                char      **response_body,
+                                char      **error);
+
 static int
 docker_request (const char *path,
                 char      **error)
 {
-  const char *socket_path = docker_socket_path ();
+  return docker_request_full ("GET", path, NULL, NULL, error);
+}
+
+static int
+docker_request_full (const char *method,
+                     const char *path,
+                     const char *body,
+                     char      **response_body,
+                     char      **error)
+{
+  const char *socket_path = NULL;
   struct sockaddr_un address;
-  char request[1024];
-  char response[4096];
+  char request[2048];
+  char *response = NULL;
+  size_t capacity = 16384;
   size_t used = 0;
   ssize_t n;
   int status = -1;
   int sock;
+
+  if (docker_socket_path (&socket_path, error) != 0)
+    return -1;
 
   sock = socket (AF_UNIX, SOCK_STREAM, 0);
   if (sock < 0)
@@ -195,8 +200,15 @@ docker_request (const char *path,
                         socket_path, strerror (saved));
     }
 
-  snprintf (request, sizeof (request),
-            "GET %s HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n", path);
+  if (body != NULL)
+    snprintf (request, sizeof (request),
+              "%s %s HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\n"
+              "Content-Length: %zu\r\nConnection: close\r\n\r\n%s",
+              method, path, strlen (body), body);
+  else
+    snprintf (request, sizeof (request),
+              "%s %s HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
+              method, path);
 
   if (send (sock, request, strlen (request), MSG_NOSIGNAL) < 0)
     {
@@ -207,13 +219,21 @@ docker_request (const char *path,
                         path, strerror (saved));
     }
 
-  while (used + 1 < sizeof (response))
+  response = xmalloc (capacity);
+  for (;;)
     {
-      n = read (sock, response + used, sizeof (response) - used - 1);
+      if (used + 1 >= capacity)
+        {
+          capacity *= 2;
+          response = xrealloc (response, capacity);
+        }
+
+      n = read (sock, response + used, capacity - used - 1);
       if (n < 0)
         {
           if (errno == EINTR)
             continue;
+          free (response);
           return set_error (error, "reading the answer to %s failed: %s",
                             path, strerror (errno));
         }
@@ -227,21 +247,114 @@ docker_request (const char *path,
   close (sock);
 
   if (sscanf (response, "HTTP/%*d.%*d %d", &status) != 1)
-    return set_error (error, "the Docker daemon answered %s with something that is not HTTP",
-                      path);
+    {
+      free (response);
+      return set_error (error, "the Docker daemon answered %s with something that is not HTTP",
+                        path);
+    }
 
+  if (response_body != NULL)
+    {
+      const char *body_start = strstr (response, "\r\n\r\n");
+
+      *response_body = strdup (body_start != NULL ? body_start + 4 : "");
+    }
+
+  free (response);
   return status;
+}
+
+/* The diff ids of the image, base layer first, as the daemon reports them
+ * for this reference right now. They are what the layers are named after. */
+static int
+image_diff_ids (const char  *reference,
+                char       **diff_ids,
+                size_t      *n_diff_ids,
+                char       **error)
+{
+  cleanup_free char *encoded = NULL;
+  cleanup_free char *request = NULL;
+  cleanup_free char *answer = NULL;
+  const char *layers;
+  char *out;
+  size_t count = 0;
+  size_t length = 0;
+  int status;
+
+  encoded = url_encode (reference);
+  request = strconcat3 ("/images/", encoded, "/json");
+
+  status = docker_request_full ("GET", request, NULL, &answer, error);
+  if (status < 0)
+    return -1;
+
+  if (status == 404)
+    return set_error (error,
+                      "the image %s is not present locally; "
+                      "fetch it first, for example with \"docker pull %s\"",
+                      reference, reference);
+
+  if (status != 200)
+    return set_error (error, "the Docker daemon answered for image %s with status %d",
+                      reference, status);
+
+  layers = answer != NULL ? strstr (answer, "\"Layers\":[") : NULL;
+  if (layers == NULL)
+    return set_error (error, "the Docker daemon did not report the layers of %s",
+                      reference);
+
+  layers += strlen ("\"Layers\":[");
+
+  out = xcalloc (strlen (layers) + 1);
+
+  while (*layers != '\0' && *layers != ']')
+    {
+      const char *start;
+      const char *end;
+
+      if (*layers != '"')
+        {
+          layers++;
+          continue;
+        }
+
+      start = ++layers;
+      end = strchr (start, '"');
+      if (end == NULL)
+        break;
+
+      if (length > 0)
+        out[length++] = ' ';
+
+      memcpy (out + length, start, (size_t) (end - start));
+      length += (size_t) (end - start);
+      count++;
+      layers = end + 1;
+    }
+
+  if (count == 0)
+    {
+      free (out);
+      return set_error (error, "the image %s has no layers", reference);
+    }
+
+  *diff_ids = out;
+  *n_diff_ids = count;
+  return 0;
 }
 
 static int
 check_docker (const char *reference,
               char      **error)
 {
-  const char *path = docker_socket_path ();
+  const char *path = NULL;
   struct stat info;
   int status;
   cleanup_free char *encoded = NULL;
   cleanup_free char *request = NULL;
+
+  if (docker_socket_path (&path, error) != 0)
+    return -1;
 
   if (stat (path, &info) != 0)
     return set_error (error,
@@ -252,13 +365,19 @@ check_docker (const char *reference,
   if (!S_ISSOCK (info.st_mode))
     return set_error (error, "%s is not a socket", path);
 
-  if (geteuid () != 0 && !in_group (info.st_gid))
+  if (geteuid () != 0 && info.st_uid != geteuid () && !in_group (info.st_gid))
     {
       struct group *group = getgrgid (info.st_gid);
+      struct passwd *owner = getpwuid (info.st_uid);
 
       return set_error (error,
-                        "the Docker socket %s belongs to group %s, and this user is not a member of it",
-                        path, group != NULL ? group->gr_name : "?");
+                        "the Docker socket %s belongs to %s (uid %u, group %s, mode %04o), "
+                        "and this user (uid %u) is neither its owner nor a member of that group",
+                        path, owner != NULL ? owner->pw_name : "?",
+                        (unsigned) info.st_uid,
+                        group != NULL ? group->gr_name : "?",
+                        (unsigned) (info.st_mode & 07777),
+                        (unsigned) geteuid ());
     }
 
   status = docker_request ("/_ping", error);
@@ -488,7 +607,8 @@ bwrap_docker_resolve_layers (const char *reference,
                              size_t     *n_layers,
                              char      **error)
 {
-  cleanup_free char *qualified = NULL;
+  cleanup_free char *diff_ids = NULL;
+  size_t n_diff_ids = 0;
   cleanup_free char *socket_dir = NULL;
   cleanup_free char *socket_path = NULL;
   cleanup_free char *mount_snapshotter = NULL;
@@ -522,9 +642,8 @@ bwrap_docker_resolve_layers (const char *reference,
   if (check_docker (reference, error) != 0)
     return -1;
 
-  qualified = qualify_reference (reference);
-  if (qualified == NULL)
-    return set_error (error, "out of memory");
+  if (image_diff_ids (reference, &diff_ids, &n_diff_ids, error) != 0)
+    return -1;
 
   socket_dir = make_socket_dir (error);
   if (socket_dir == NULL)
@@ -570,20 +689,37 @@ bwrap_docker_resolve_layers (const char *reference,
 
   if (child == 0)
     {
-      char *const argv[] = {
-        (char *) "docker", "run", "--rm", "--cap-add", "SYS_ADMIN",
+      static const char *const fixed_arguments[] = {
+        "docker", "run", "--rm", "--cap-add", "SYS_ADMIN",
         /* Without an explicit entrypoint the image would run its own
          * program as root, with CAP_SYS_ADMIN and read access to the layers
          * of every image on the host. */
         "--entrypoint", "/bwrap-docker-broker",
-        "-v", mount_snapshotter,
-        "-v", mount_socket,
-        "-v", mount_broker,
-        (char *) reference,
-        "/snap/metadata.db", "/snap/snapshots", "/sock/broker.sock",
-        qualified,
-        NULL
+        "-v", NULL /* snapshotter */, "-v", NULL /* socket */, "-v", NULL /* broker */,
+        NULL /* image */,
+        "/snap/metadata.db", "/snap/snapshots", "/sock/broker.sock"
       };
+      size_t n_fixed = sizeof (fixed_arguments) / sizeof (fixed_arguments[0]);
+      char **argv = xcalloc (sizeof (char *) * (n_fixed + n_diff_ids + 1));
+      const char *cursor = diff_ids;
+      size_t i;
+
+      for (i = 0; i < n_fixed; i++)
+        argv[i] = (char *) fixed_arguments[i];
+
+      argv[8] = mount_snapshotter;
+      argv[10] = mount_socket;
+      argv[12] = mount_broker;
+      argv[13] = (char *) reference;
+
+      for (i = 0; i < n_diff_ids; i++)
+        {
+          const char *end = strchr (cursor, ' ');
+          size_t length = end != NULL ? (size_t) (end - cursor) : strlen (cursor);
+
+          argv[n_fixed + i] = strndup (cursor, length);
+          cursor += length + (end != NULL ? 1 : 0);
+        }
 
       close (listen_fd);
       close (stderr_pipe[0]);
@@ -619,8 +755,10 @@ bwrap_docker_resolve_layers (const char *reference,
 
   if (rc != 0)
     {
-      /* keep the first message, add what the broker reported */
-      if (error != NULL && *error != NULL && log_used > 0)
+      /* Some messages already carry what the broker said; add it only when
+       * they do not, so that it is never printed twice. */
+      if (error != NULL && *error != NULL && log_used > 0 &&
+          strstr (*error, broker_log) == NULL)
         {
           char *combined = xasprintf ("%s (the broker said: %s)", *error, broker_log);
 

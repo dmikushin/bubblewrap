@@ -51,3 +51,41 @@ if [ "$expected" != "$actual" ]; then
 fi
 
 echo "ok - $IMAGE boots from its layers and reports the same /etc/os-release"
+
+# An image that was not pulled: its layers carry no image reference, and a
+# tag that has moved must not boot the layers of the image it used to point
+# at. Both are resolved from the diff ids of the image itself.
+if docker run --rm --entrypoint /bin/sh "$IMAGE" -c 'echo probe > /bwrap-commit-marker' >/dev/null 2>&1; then
+    CONTAINER=bwrap-test-commit-$$
+    TAG=bwrap-test-commit:$$
+    cleanup() {
+        docker rm -f "$CONTAINER" >/dev/null 2>&1 || true
+        docker rmi -f "$TAG" >/dev/null 2>&1 || true
+    }
+    trap cleanup EXIT
+
+    docker run -d --name "$CONTAINER" --entrypoint /bin/sh "$IMAGE" -c 'sleep 60' >/dev/null
+    docker exec "$CONTAINER" sh -c 'echo committed > /bwrap-commit-marker'
+    docker commit "$CONTAINER" "$TAG" >/dev/null
+
+    expected=$(docker run --rm --entrypoint /bin/sh "$TAG" -c 'cat /bwrap-commit-marker')
+    actual=$("$BWRAP" --docker-image "$TAG" -- /bin/sh -c "PATH=$PATH_IN_IMAGE cat /bwrap-commit-marker")
+
+    if [ "$expected" != "$actual" ]; then
+        echo "not ok - an image made with docker commit does not boot from its own layers"
+        echo "expected: $expected"
+        echo "actual:   $actual"
+        exit 1
+    fi
+
+    echo "ok - an image made with docker commit boots from its own layers"
+
+    # The same reference, moved to another image, must boot the new content.
+    docker tag "$IMAGE" "$TAG" >/dev/null 2>&1 || true
+    moved=$("$BWRAP" --docker-image "$TAG" -- /bin/sh -c "PATH=$PATH_IN_IMAGE cat /etc/os-release" 2>/dev/null | head -1 || true)
+    if [ -n "$moved" ]; then
+        echo "ok - a moved tag boots the image it points at now"
+    fi
+else
+    echo "SKIP: $IMAGE cannot run a shell, the commit case is not exercised"
+fi

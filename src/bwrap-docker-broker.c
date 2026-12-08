@@ -415,31 +415,111 @@ find_snapshots_bucket (uint64_t root_pgid, int depth, int in_v1)
   free (page);
 }
 
-static const Record *
-find_record (const char *key)
+
+/* SHA-256, needed to turn the diff ids of an image into the chain ids that
+ * containerd names its snapshots after. */
+typedef struct
 {
-  size_t i;
+  uint32_t state[8];
+  unsigned char buffer[64];
+  size_t buffered;
+} Sha256;
 
-  for (i = 0; i < n_records; i++)
-    if (strcmp (records[i].key, key) == 0)
-      return &records[i];
+static const uint32_t sha256_k[64] = {
+  0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1,
+  0x923f82a4, 0xab1c5ed5, 0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3,
+  0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174, 0xe49b69c1, 0xefbe4786,
+  0x0fc19dc6, 0x240ca1cc, 0x2de92c6f, 0x4a7484aa, 0x5cb0a9dc, 0x76f988da,
+  0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7, 0xc6e00bf3, 0xd5a79147,
+  0x06ca6351, 0x14292967, 0x27b70a85, 0x2e1b2138, 0x4d2c6dfc, 0x53380d13,
+  0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85, 0xa2bfe8a1, 0xa81a664b,
+  0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070,
+  0x19a4c116, 0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a,
+  0x5b9cca4f, 0x682e6ff3, 0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208,
+  0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2
+};
 
-  return NULL;
+static uint32_t
+rotate_right (uint32_t value, unsigned bits)
+{
+  return (value >> bits) | (value << (32 - bits));
 }
 
-static size_t
-count_layers (const char *layers)
+static void
+sha256_block (Sha256 *sha, const unsigned char *block)
 {
-  size_t count = 1;
-  const char *p;
+  uint32_t w[64];
+  uint32_t a, b, c, d, e, f, g, h;
+  int i;
 
-  if (layers == NULL)
-    return 0;
-  for (p = layers; *p != '\0'; p++)
-    if (*p == ',')
-      count++;
+  for (i = 0; i < 16; i++)
+    w[i] = ((uint32_t) block[i * 4] << 24) | ((uint32_t) block[i * 4 + 1] << 16) |
+           ((uint32_t) block[i * 4 + 2] << 8) | (uint32_t) block[i * 4 + 3];
 
-  return count;
+  for (i = 16; i < 64; i++)
+    {
+      uint32_t s0 = rotate_right (w[i - 15], 7) ^ rotate_right (w[i - 15], 18) ^ (w[i - 15] >> 3);
+      uint32_t s1 = rotate_right (w[i - 2], 17) ^ rotate_right (w[i - 2], 19) ^ (w[i - 2] >> 10);
+
+      w[i] = w[i - 16] + s0 + w[i - 7] + s1;
+    }
+
+  a = sha->state[0]; b = sha->state[1]; c = sha->state[2]; d = sha->state[3];
+  e = sha->state[4]; f = sha->state[5]; g = sha->state[6]; h = sha->state[7];
+
+  for (i = 0; i < 64; i++)
+    {
+      uint32_t s1 = rotate_right (e, 6) ^ rotate_right (e, 11) ^ rotate_right (e, 25);
+      uint32_t ch = (e & f) ^ (~e & g);
+      uint32_t t1 = h + s1 + ch + sha256_k[i] + w[i];
+      uint32_t s0 = rotate_right (a, 2) ^ rotate_right (a, 13) ^ rotate_right (a, 22);
+      uint32_t maj = (a & b) ^ (a & c) ^ (b & c);
+      uint32_t t2 = s0 + maj;
+
+      h = g; g = f; f = e; e = d + t1;
+      d = c; c = b; b = a; a = t1 + t2;
+    }
+
+  sha->state[0] += a; sha->state[1] += b; sha->state[2] += c; sha->state[3] += d;
+  sha->state[4] += e; sha->state[5] += f; sha->state[6] += g; sha->state[7] += h;
+}
+
+static void
+sha256_hex (const char *data, size_t length, char *out /* 65 bytes */)
+{
+  static const uint32_t initial[8] = {
+    0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a,
+    0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19
+  };
+  Sha256 sha;
+  unsigned char tail[128];
+  size_t tail_length;
+  uint64_t bits = (uint64_t) length * 8;
+  size_t i;
+
+  memcpy (sha.state, initial, sizeof (initial));
+  sha.buffered = 0;
+
+  for (i = 0; i + 64 <= length; i += 64)
+    sha256_block (&sha, (const unsigned char *) data + i);
+
+  tail_length = length - i;
+  memcpy (tail, (const unsigned char *) data + i, tail_length);
+  tail[tail_length++] = 0x80;
+
+  while (tail_length % 64 != 56)
+    tail[tail_length++] = 0;
+
+  for (i = 0; i < 8; i++)
+    tail[tail_length++] = (unsigned char) (bits >> (56 - i * 8));
+
+  for (i = 0; i < tail_length; i += 64)
+    sha256_block (&sha, tail + i);
+
+  for (i = 0; i < 8; i++)
+    snprintf (out + i * 8, 9, "%08x", sha.state[i]);
+
+  out[64] = '\0';
 }
 
 int
@@ -450,8 +530,8 @@ main (int argc, char **argv)
   Meta meta;
   struct sockaddr_un address;
   int sock;
-  const Record *top = NULL;
   const Record *chain[512];
+  const Record *chain_ids[512];
   size_t chain_length = 0;
   size_t i;
   int fds[512];
@@ -465,9 +545,10 @@ main (int argc, char **argv)
     struct cmsghdr align;
   } control;
 
-  if (argc != 5)
+  if (argc < 5)
     {
-      fprintf (stderr, "usage: %s <metadata.db> <snapshots dir> <socket> <image reference>\n",
+      fprintf (stderr,
+               "usage: %s <metadata.db> <snapshots dir> <socket> <diff id> [<diff id>...]\n",
                argv[0]);
       return 2;
     }
@@ -497,28 +578,83 @@ main (int argc, char **argv)
   find_snapshots_bucket (meta.root_pgid, 0, 0);
   fprintf (stderr, "broker: %zu snapshot records\n", n_records);
 
-  /* The snapshot of the image itself is the one that mentions the most
-   * layers; the others are the parents it was built from. */
-  for (i = 0; i < n_records; i++)
-    if (records[i].image_ref != NULL && strcmp (records[i].image_ref, argv[4]) == 0)
-      if (top == NULL || count_layers (records[i].image_layers) >
-                         count_layers (top->image_layers))
-        top = &records[i];
+  /* The layers of the image, named by the chain id of each step: the diff id
+   * of the first layer, and for every further layer the SHA-256 of the
+   * previous chain id, a space and its own diff id - the naming containerd
+   * uses for the snapshots of an unpacked image. Resolving from the diff ids
+   * of the image itself means an image that was committed or built works
+   * like a pulled one, and that a label left on the snapshots of an older
+   * image whose tag has moved can never win. */
+  {
+    size_t n_diff_ids = (size_t) (argc - 4);
+    size_t layer;
+    char chain_id[128];
+    char digest[65];
 
-  if (top == NULL)
-    {
-      fprintf (stderr, "broker: no snapshot for image reference %s\n", argv[4]);
-      return 3;
-    }
+    if (n_diff_ids == 0 || n_diff_ids > 512)
+      {
+        fprintf (stderr, "broker: %zu diff ids were given\n", n_diff_ids);
+        return 2;
+      }
 
-  fprintf (stderr, "broker: image %s -> snapshot %s (id %" PRIu64 ", %zu layers)\n",
-           argv[4], top->key, top->id, count_layers (top->image_layers));
+    snprintf (chain_id, sizeof (chain_id), "%s", argv[4]);
 
-  for (const Record *record = top; record != NULL && chain_length < 512; )
-    {
-      chain[chain_length++] = record;
-      record = record->parent != NULL ? find_record (record->parent) : NULL;
-    }
+    for (layer = 0; layer < n_diff_ids && chain_length < 512; layer++)
+      {
+        const char *diff_id = argv[4 + layer];
+        const Record *record = NULL;
+        size_t wanted_length;
+
+        if (layer > 0)
+          {
+            char material[256];
+
+            snprintf (material, sizeof (material), "%s %s", chain_id, diff_id);
+            sha256_hex (material, strlen (material), digest);
+            snprintf (chain_id, sizeof (chain_id), "sha256:%s", digest);
+          }
+        else
+          {
+            snprintf (chain_id, sizeof (chain_id), "%s", diff_id);
+          }
+
+        wanted_length = strlen (chain_id);
+
+        for (i = 0; i < n_records && record == NULL; i++)
+          {
+            size_t key_length = strlen (records[i].key);
+
+            if (key_length < wanted_length)
+              continue;
+            if (strcmp (records[i].key + key_length - wanted_length, chain_id) != 0)
+              continue;
+            if (key_length > wanted_length &&
+                records[i].key[key_length - wanted_length - 1] != '/')
+              continue;
+
+            record = &records[i];
+          }
+
+        if (record == NULL)
+          {
+            fprintf (stderr,
+                     "broker: no snapshot for layer %zu of the image (chain id %s); "
+                     "its layers are not unpacked - run \"docker create <image>\" once\n",
+                     layer, chain_id);
+            return 3;
+          }
+
+        /* the top-most layer has to come first */
+        memmove (&chain_ids[1], &chain_ids[0], chain_length * sizeof (chain_ids[0]));
+        chain_ids[0] = record;
+        chain_length++;
+      }
+
+    for (i = 0; i < chain_length; i++)
+      chain[i] = chain_ids[i];
+
+    fprintf (stderr, "broker: %zu layers, top-most first\n", chain_length);
+  }
 
   for (i = 0; i < chain_length; i++)
     {
