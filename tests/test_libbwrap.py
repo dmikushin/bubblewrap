@@ -176,6 +176,61 @@ class BackgroundSandboxTest(unittest.TestCase):
         self.assertEqual(self.processes_with_tag(tag), [],
                          "no process of the sandbox may outlive terminate()")
 
+
+    def test_kill_leaves_nothing_behind_with_caller_options(self):
+        """Options built by the caller do not get a pid namespace of their
+        own; the module adds one, so kill() still takes everything down."""
+        tag = "bwrap-pytest-caller-options-%d" % os.getpid()
+        options = bwrap.Options()
+        for path in ("/usr", "/bin", "/sbin", "/lib", "/lib64", "/etc"):
+            options.ro_bind(path, path, True)
+        options.proc("/proc")
+        options.dev("/dev")
+        options.tmpfs("/tmp")
+
+        sandbox = bwrap.spawn(
+            ["/bin/sh", "-c",
+             'setsid /bin/sh -c "while :; do sleep 5; done" %s >/dev/null 2>&1 & '
+             'sleep 300' % tag],
+            options)
+
+        deadline = time.monotonic() + 10
+        while not self.processes_with_tag(tag) and time.monotonic() < deadline:
+            time.sleep(0.05)
+        self.assertTrue(self.processes_with_tag(tag),
+                        "the daemon must be running before kill()")
+
+        sandbox.kill()
+        self.assertIsNotNone(sandbox.wait(timeout=10))
+
+        deadline = time.monotonic() + 10
+        while self.processes_with_tag(tag) and time.monotonic() < deadline:
+            time.sleep(0.05)
+        self.assertEqual(self.processes_with_tag(tag), [],
+                         "kill() must leave no process behind")
+
+    def test_a_forked_child_does_not_keep_the_sandbox_alive(self):
+        """The sandbox belongs to the process that started it. A child of
+        that process must not keep it alive."""
+        tag = "bwrap-pytest-fork-%d" % os.getpid()
+
+        owner = os.fork()
+        if owner == 0:
+            bwrap.run_script("sleep 300 # %s" % tag)
+            grandchild = os.fork()
+            if grandchild == 0:
+                time.sleep(4)
+                os._exit(0)
+            os._exit(0)
+
+        os.waitpid(owner, 0)
+
+        deadline = time.monotonic() + 10
+        while self.processes_with_tag(tag) and time.monotonic() < deadline:
+            time.sleep(0.05)
+        self.assertEqual(self.processes_with_tag(tag), [],
+                         "the sandbox must not outlive the process that started it")
+
     def test_a_sandbox_survives_the_thread_that_spawned_it(self):
         """A sandbox is a process of its own: the thread that called spawn()
         may come and go without taking the sandbox with it."""

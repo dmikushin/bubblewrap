@@ -51,6 +51,34 @@
 static int liveness_read_fd = -1;
 static int liveness_write_fd = -1;
 
+/* Set while this thread is forking a supervisor. */
+static __thread int forking_supervisor;
+
+/* Runs in a child right after fork(). The write end belongs to the process
+ * that owns the sandboxes: a forked child that kept it would keep every
+ * sandbox alive after that process is gone, so a child of the interpreter
+ * gives up both ends and makes its own pair when it starts a sandbox of its
+ * own. The supervisor we fork ourselves keeps the read end - it is the one
+ * that watches it - and gives up the write end. */
+static void
+after_fork_child (void)
+{
+  if (liveness_write_fd >= 0)
+    {
+      close (liveness_write_fd);
+      liveness_write_fd = -1;
+    }
+
+  if (forking_supervisor)
+    return;
+
+  if (liveness_read_fd >= 0)
+    {
+      close (liveness_read_fd);
+      liveness_read_fd = -1;
+    }
+}
+
 static int
 module_liveness_fd (void)
 {
@@ -1086,11 +1114,12 @@ Sandbox_wait (SandboxObject *self,
 }
 
 /* Only the supervisor is signalled. Every sandbox this module starts has
- * its own pid namespace and PR_SET_PDEATHSIG (--die-with-parent), so when
- * the supervisor dies the kernel kills the sandbox init and then every
- * process of the namespace with it - including processes that have
- * daemonized themselves and would no longer be visible to a scan of
- * /proc. */
+ * its own pid namespace and --die-with-parent, so when the supervisor dies
+ * the kernel kills the sandbox init and then every process of the namespace
+ * with it - including processes that have daemonized themselves and would
+ * no longer be visible to a scan of /proc. The supervisor itself goes away
+ * when the process that started it closes the liveness descriptor, not
+ * through PR_SET_PDEATHSIG, which would tie it to the starting thread. */
 static PyObject *
 Sandbox_terminate (SandboxObject *self,
                    PyObject      *Py_UNUSED (ignored))
@@ -1702,6 +1731,20 @@ spawn_with_command (PyObject *command,
 
   opts = (OptionsObject *) options_obj;
 
+  /* Whatever options the caller built, the sandbox gets its own pid
+   * namespace and dies with its supervisor: terminate() and kill() signal
+   * the supervisor only, and without these two the processes inside would
+   * stay behind. Neither needs privileges, and a caller who needs a
+   * different shape builds the sandbox with the C API. */
+  if (bwrap_options_unshare (opts->opts, BWRAP_UNSHARE_PID, &error) != 0 ||
+      bwrap_options_die_with_parent (opts->opts, &error) != 0)
+    {
+      PyObject *exception = raise_lib_error (error, "the sandbox could not be built");
+
+      Py_DECREF (options_obj);
+      return exception;
+    }
+
   if (sequence_to_argv (command, &argv, &argc, &keep) != 0)
     {
       Py_DECREF (options_obj);
@@ -1729,7 +1772,9 @@ spawn_with_command (PyObject *command,
       return NULL;
     }
 
+  forking_supervisor = 1;
   rc = bwrap_spawn_with_liveness (opts->opts, liveness_fd, &pid, &error);
+  forking_supervisor = 0;
   Py_END_ALLOW_THREADS
 
   if (rc != 0)
@@ -2789,7 +2834,9 @@ interactive_start (const char *public_key,
       goto fail;
     }
 
+  forking_supervisor = 1;
   rc = bwrap_spawn_with_liveness (opts, liveness_fd, &pid, &error);
+  forking_supervisor = 0;
   Py_END_ALLOW_THREADS
 
   if (rc != 0)
@@ -3114,6 +3161,15 @@ PyInit_bwrap (void)
   module = PyModule_Create (&bwrap_module);
   if (module == NULL)
     return NULL;
+
+  if (module_liveness_fd () < 0)
+    {
+      PyErr_SetFromErrno (PyExc_OSError);
+      Py_DECREF (module);
+      return NULL;
+    }
+
+  pthread_atfork (NULL, NULL, after_fork_child);
 
   Py_INCREF (&OptionsType);
   if (PyModule_AddObject (module, "Options", (PyObject *) &OptionsType) < 0)
