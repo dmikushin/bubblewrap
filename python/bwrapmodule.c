@@ -2159,13 +2159,57 @@ pick_free_port (void)
   return port;
 }
 
+/* Where the package keeps the programs it ships: the SSH init, dropbearkey
+ * and the Docker broker. Set by bwrap/__init__.py, so that a wheel finds
+ * them next to itself. */
+static char helper_dir[PATH_MAX];
+
+static PyObject *
+module_set_helper_dir (PyObject *Py_UNUSED (self),
+                       PyObject *args)
+{
+  const char *path = NULL;
+
+  if (!PyArg_ParseTuple (args, "s", &path))
+    return NULL;
+
+  snprintf (helper_dir, sizeof (helper_dir), "%s", path);
+  bwrap_docker_set_helper_dir (path);
+
+  Py_RETURN_NONE;
+}
+
+/* A tool of the given name in the package directory, or NULL. The caller
+ * owns the buffer: two tools are resolved one after the other, and a shared
+ * buffer would make the second path overwrite the first. */
+static const char *
+helper_dir_tool (const char *name,
+                 char       *buffer,
+                 size_t      size)
+{
+  if (helper_dir[0] == '\0')
+    return NULL;
+
+  snprintf (buffer, size, "%s/%s", helper_dir, name);
+
+  return access (buffer, X_OK) == 0 ? buffer : NULL;
+}
+
 static const char *
 resolve_tool (const char *parameter,
+              const char *name,
               const char *build_path,
-              const char *install_path)
+              const char *install_path,
+              char       *buffer,
+              size_t      buffer_size)
 {
+  const char *shipped = helper_dir_tool (name, buffer, buffer_size);
+
   if (parameter != NULL && parameter[0] != '\0')
     return parameter;
+
+  if (shipped != NULL)
+    return shipped;
 
   if (build_path != NULL && build_path[0] != '\0' && access (build_path, X_OK) == 0)
     return build_path;
@@ -2532,7 +2576,9 @@ interactive_start (const char *public_key,
   const char *public_key_line = NULL; /* public_key without trailing space */
   size_t public_key_len = 0;
   const char *init_path;
-  const char *keygen_path;
+  const char *keygen_path;  char init_buffer[PATH_MAX + 64];
+  char keygen_buffer[PATH_MAX + 64];
+
   const char *home;
   struct passwd *pw;
   bwrap_options *opts = NULL;
@@ -2600,9 +2646,12 @@ interactive_start (const char *public_key,
 
   *used_port = port;
 
-  init_path = resolve_tool (init_arg, BWRAP_SSH_INIT_BUILD_PATH, BWRAP_SSH_INIT_INSTALL_PATH);
-  keygen_path = resolve_tool (keygen_arg, BWRAP_DROPBEARKEY_BUILD_PATH,
-                             BWRAP_DROPBEARKEY_INSTALL_PATH);
+  init_path = resolve_tool (init_arg, "bwrap-ssh-init", BWRAP_SSH_INIT_BUILD_PATH,
+                            BWRAP_SSH_INIT_INSTALL_PATH,
+                            init_buffer, sizeof (init_buffer));
+  keygen_path = resolve_tool (keygen_arg, "dropbearkey", BWRAP_DROPBEARKEY_BUILD_PATH,
+                             BWRAP_DROPBEARKEY_INSTALL_PATH,
+                             keygen_buffer, sizeof (keygen_buffer));
 
   if (access (init_path, X_OK) != 0)
     {
@@ -3311,6 +3360,9 @@ static PyMethodDef module_methods[] = {
 #endif
   { "version", (PyCFunction) module_version, METH_NOARGS,
     "version()\n--\n\nThe version of bubblewrap this module was built against." },
+  { "_set_helper_dir", module_set_helper_dir, METH_VARARGS,
+    "_set_helper_dir(path)\n--\n\nTell the module where the package keeps the programs it\n"
+    "ships: bwrap-ssh-init, dropbearkey and bwrap-docker-broker." },
   { "usage", (PyCFunction) module_usage, METH_VARARGS,
     "usage(program_name='bwrap')\n--\n\nPrint the command line usage to stdout." },
   { NULL, NULL, 0, NULL }
@@ -3318,7 +3370,7 @@ static PyMethodDef module_methods[] = {
 
 static struct PyModuleDef bwrap_module = {
   PyModuleDef_HEAD_INIT,
-  "bwrap",
+  "bwrap._bwrap",
   "Python bindings for libbwrap: background sandboxes built from an Options object.",
   -1,
   module_methods,
@@ -3329,7 +3381,7 @@ static struct PyModuleDef bwrap_module = {
 };
 
 PyMODINIT_FUNC
-PyInit_bwrap (void)
+PyInit__bwrap (void)
 {
   PyObject *module;
 

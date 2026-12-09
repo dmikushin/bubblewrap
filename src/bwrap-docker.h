@@ -28,6 +28,10 @@
  * except the command line tool. */
 void bwrap_docker_install_interrupt_cleanup (void);
 
+/* Where the package keeps the programs it ships; the broker is looked for
+ * there before the installed and the build-tree paths. */
+void bwrap_docker_set_helper_dir (const char *dir);
+
 int bwrap_docker_resolve_layers (const char *reference,
                                  int        *layer_fds,
                                  size_t      max_layers,

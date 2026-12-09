@@ -97,6 +97,22 @@ cmake --build _builddir
 sudo cmake --install _builddir
 ```
 
+Installing the Python bindings
+------------------------------
+
+The Python package is built and installed with pip, from a wheel that
+carries the extension and the programs it needs:
+
+```
+pip install .
+```
+
+The wheel installs `bwrap` as a package: `bwrap/_bwrap.so` is the extension
+and `bwrap/libexec` holds `bwrap-ssh-init`, `dropbearkey` and
+`bwrap-docker-broker`, which the package finds next to itself. A system
+install with `cmake --install` puts the package into Python's site
+directory and those programs into `libexec/bwrap`.
+
 Booting from a Docker image
 ---------------------------
 

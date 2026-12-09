@@ -592,13 +592,32 @@ remove_stale_socket_dirs (void)
     }
 }
 
+/* Where the package keeps the programs it ships, set by the Python package
+ * so that a wheel finds its broker next to itself. */
+static char helper_dir[PATH_MAX];
+
+void
+bwrap_docker_set_helper_dir (const char *dir)
+{
+  snprintf (helper_dir, sizeof (helper_dir), "%s", dir != NULL ? dir : "");
+}
+
 static const char *
 broker_path (void)
 {
   const char *from_env = getenv ("BWRAP_DOCKER_BROKER");
+  static char shipped[PATH_MAX + 64];
 
   if (from_env != NULL && from_env[0] != '\0')
     return from_env;
+
+  if (helper_dir[0] != '\0')
+    {
+      snprintf (shipped, sizeof (shipped), "%s/bwrap-docker-broker", helper_dir);
+
+      if (access (shipped, X_OK) == 0)
+        return shipped;
+    }
 
   /* An installed program uses the installed broker, even on a machine where
    * a build tree is still lying around; the build tree is the fallback for

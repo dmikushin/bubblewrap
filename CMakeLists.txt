@@ -317,25 +317,57 @@ endif()
 option(BWRAP_PYTHON_MODULE "Build the Python extension module" ON)
 find_package(Python3 COMPONENTS Interpreter Development.Module)
 if(BWRAP_PYTHON_MODULE AND Python3_Interpreter_FOUND AND Python3_Development.Module_FOUND)
+  # The package is bwrap/_bwrap.so plus bwrap/__init__.py; the programs it
+  # needs at run time are shipped next to it, so that a wheel is
+  # self-contained. A system install puts the package where Python looks
+  # for it and the programs into libexec.
   add_library(bwrap_python MODULE python/bwrapmodule.c)
   set_target_properties(bwrap_python PROPERTIES
     PREFIX ""
     SUFFIX ".so"
-    OUTPUT_NAME bwrap
-    LIBRARY_OUTPUT_DIRECTORY ${CMAKE_CURRENT_BINARY_DIR}/python
-    # Only PyInit_bwrap leaves the module; the helpers compiled into it must
-    # not take over names such as die or warn in the interpreter.
+    OUTPUT_NAME _bwrap
+    LIBRARY_OUTPUT_DIRECTORY ${CMAKE_CURRENT_BINARY_DIR}/python/bwrap
+    # Only PyInit__bwrap leaves the module; the helpers compiled into it
+    # must not take over names such as die or warn in the interpreter.
     C_VISIBILITY_PRESET hidden
   )
-  target_link_libraries(bwrap_python PRIVATE bwrap_shared Python3::Module)
-  # The installed module finds the installed library next to it.
-  set_target_properties(bwrap_python PROPERTIES
-    INSTALL_RPATH "$ORIGIN/../.."
+  if(SKBUILD)
+    # A wheel carries no libbwrap.so: the extension is linked statically, so
+    # that it has nothing to find at run time.
+    target_link_libraries(bwrap_python PRIVATE bwrap_static Python3::Module)
+  else()
+    target_link_libraries(bwrap_python PRIVATE bwrap_shared Python3::Module)
+    # The installed module finds the installed library next to it.
+    set_target_properties(bwrap_python PROPERTIES
+      INSTALL_RPATH "$ORIGIN/../.."
+    )
+  endif()
+
+  # The build tree is importable as well: the package directory is
+  # ${CMAKE_CURRENT_BINARY_DIR}/python.
+  add_custom_command(TARGET bwrap_python POST_BUILD
+    COMMAND ${CMAKE_COMMAND} -E copy_if_different
+      ${CMAKE_CURRENT_SOURCE_DIR}/python/bwrap/__init__.py
+      ${CMAKE_CURRENT_BINARY_DIR}/python/bwrap/__init__.py
+    VERBATIM
   )
-  install(TARGETS bwrap_python
-    LIBRARY DESTINATION ${CMAKE_INSTALL_LIBDIR}/bwrap/python
-  )
+
+  if(SKBUILD)
+    # A wheel: everything under bwrap/, so that the package finds its
+    # programs in its own directory.
+    install(TARGETS bwrap_python LIBRARY DESTINATION bwrap)
+    install(FILES python/bwrap/__init__.py DESTINATION bwrap)
+    set(bwrap_helper_destination bwrap/libexec)
+  else()
+    install(TARGETS bwrap_python
+      LIBRARY DESTINATION ${Python3_SITEARCH}/bwrap)
+    install(FILES python/bwrap/__init__.py
+      DESTINATION ${Python3_SITEARCH}/bwrap)
+    set(bwrap_helper_destination ${CMAKE_INSTALL_LIBEXECDIR}/bwrap)
+  endif()
   if(TARGET bwrap_docker)
+    install(TARGETS bwrap_docker_broker
+      RUNTIME DESTINATION ${bwrap_helper_destination})
     # The resolver is not part of libbwrap and uses the internal helpers of
     # utils.c, which the shared library does not export; compile both into
     # the module.
@@ -348,6 +380,8 @@ if(BWRAP_PYTHON_MODULE AND Python3_Interpreter_FOUND AND Python3_Development.Mod
   endif()
   if(TARGET bwrap_ssh_init)
     # interactive() disappears from the module when the SSH support is off.
+    install(TARGETS bwrap_ssh_init dropbearkey
+      RUNTIME DESTINATION ${bwrap_helper_destination})
     target_compile_definitions(bwrap_python PRIVATE
       BWRAP_HAVE_SSH=1
       BWRAP_SSH_INIT_BUILD_PATH="$<TARGET_FILE:bwrap_ssh_init>"
@@ -444,7 +478,7 @@ if(BWRAP_TESTS)
     add_test(NAME test_libbwrap.py
       COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_libbwrap.py)
     set_tests_properties(test_libbwrap.py PROPERTIES
-      ENVIRONMENT "PYTHONPATH=$<TARGET_FILE_DIR:bwrap_python>")
+      ENVIRONMENT "PYTHONPATH=${CMAKE_CURRENT_BINARY_DIR}/python")
 
     # The examples are run against the module that was just built, so they
     # cannot rot.
@@ -460,7 +494,7 @@ if(BWRAP_TESTS)
       add_test(NAME example/${example}
         COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/examples/${example})
       set_tests_properties(example/${example} PROPERTIES
-        ENVIRONMENT "PYTHONPATH=$<TARGET_FILE_DIR:bwrap_python>"
+        ENVIRONMENT "PYTHONPATH=${CMAKE_CURRENT_BINARY_DIR}/python"
         SKIP_RETURN_CODE 77)
     endforeach()
 
@@ -469,7 +503,7 @@ if(BWRAP_TESTS)
         COMMAND ${Python3_EXECUTABLE}
           ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_libbwrap_interactive.py)
       set_tests_properties(test_libbwrap_interactive.py PROPERTIES
-        ENVIRONMENT "PYTHONPATH=$<TARGET_FILE_DIR:bwrap_python>")
+        ENVIRONMENT "PYTHONPATH=${CMAKE_CURRENT_BINARY_DIR}/python")
     endif()
   endif()
 endif()
