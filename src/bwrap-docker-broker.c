@@ -651,6 +651,7 @@ main (int argc, char **argv)
   size_t i;
   int attempt;
   int resolved = 0;
+  int meta_failed = 0;
   size_t missing_layer = 0;
   char missing_chain_id[128] = "";
   int fds[512];
@@ -712,7 +713,12 @@ main (int argc, char **argv)
           /* A meta page that cannot be read is the torn write these retries
            * exist for; try again rather than give up with what we have. */
           if (read_meta (db_fd, &meta) != 0)
-            continue;
+            {
+              meta_failed = 1;
+              continue;
+            }
+
+          meta_failed = 0;
 
           page_size = meta.page_size;
         }
@@ -782,6 +788,15 @@ main (int argc, char **argv)
 
       if (resolved)
         break;
+    }
+
+  if (meta_failed)
+    {
+      fprintf (stderr,
+               "broker: the metadata of the snapshot database could not be read "
+               "again after %d attempts; the database is being written\n",
+               attempt);
+      return 3;
     }
 
   if (n_records == 0)
