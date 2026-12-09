@@ -495,7 +495,16 @@ make_socket_dir (char **error)
  * locked: every run takes an flock on its directory before the directory
  * becomes visible under its final name, so a sweep that can take the lock
  * knows the run is gone. Locks work across network namespaces and need no
- * parsing of /proc, which a listing such as /proc/net/unix would. */
+ * parsing of /proc, which a listing such as /proc/net/unix would.
+ *
+ * The runtime directory may be a shared tmpfs such as /dev/shm, where other
+ * users can create entries. Nothing is therefore removed through a path: the
+ * entry is opened without following symlinks, has to be a directory owned by
+ * this user, has to be the same inode it was when it was opened, and is
+ * emptied and removed through descriptors. A hidden directory is only
+ * considered once it is older than ten seconds, which no live run reaches,
+ * and its age is checked before the lock is taken so that a sweep cannot
+ * make a run fail while it is creating its directory. */
 static void
 remove_stale_socket_dirs (void)
 {
@@ -509,6 +518,7 @@ remove_stale_socket_dirs (void)
     {
       DIR *dir;
       struct dirent *entry;
+      int base_fd;
 
       if (bases[i] == NULL || bases[i][0] != '/')
         continue;
@@ -517,16 +527,18 @@ remove_stale_socket_dirs (void)
       if (dir == NULL)
         continue;
 
+      base_fd = dirfd (dir);
+
       while ((entry = readdir (dir)) != NULL)
         {
-          cleanup_free char *path = NULL;
-          cleanup_free char *socket_path = NULL;
-          int dir_fd;
-
           static const char hidden_prefix[] = ".bwrap-docker-tmp-";
           static const char visible_prefix[] = "bwrap-docker-";
           bool hidden = strncmp (entry->d_name, hidden_prefix,
                                  sizeof (hidden_prefix) - 1) == 0;
+          cleanup_free char *path = NULL;
+          struct stat info;
+          struct stat entry_info;
+          int dir_fd;
 
           if (strncmp (entry->d_name, visible_prefix,
                        sizeof (visible_prefix) - 1) != 0 && !hidden)
@@ -534,9 +546,24 @@ remove_stale_socket_dirs (void)
 
           path = xasprintf ("%s/%s", bases[i], entry->d_name);
 
-          dir_fd = open (path, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+          /* A symlink is not ours, and neither is anything else that is not
+           * a directory. */
+          dir_fd = open (path, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
           if (dir_fd < 0)
             continue;
+
+          if (fstat (dir_fd, &info) != 0 || !S_ISDIR (info.st_mode) ||
+              info.st_uid != getuid ())
+            {
+              close (dir_fd);
+              continue;
+            }
+
+          if (hidden && time (NULL) - info.st_mtime < 10)
+            {
+              close (dir_fd);
+              continue;
+            }
 
           if (flock (dir_fd, LOCK_EX | LOCK_NB) != 0)
             {
@@ -545,24 +572,19 @@ remove_stale_socket_dirs (void)
               continue;
             }
 
-          if (hidden)
+          /* the entry must still be the directory we hold, and not something
+           * that was swapped in after we opened it */
+          if (fstatat (base_fd, entry->d_name, &entry_info,
+                       AT_SYMLINK_NOFOLLOW) != 0 ||
+              entry_info.st_dev != info.st_dev ||
+              entry_info.st_ino != info.st_ino)
             {
-              /* A hidden directory belongs to a run that has not renamed it
-               * yet; only one that is older than a few seconds was left
-               * behind by a crash. */
-              struct stat dir_info;
-
-              if (fstat (dir_fd, &dir_info) != 0 ||
-                  time (NULL) - dir_info.st_mtime < 10)
-                {
-                  close (dir_fd);
-                  continue;
-                }
+              close (dir_fd);
+              continue;
             }
 
-          socket_path = xasprintf ("%s/broker.sock", path);
-          unlink (socket_path);
-          rmdir (path);
+          unlinkat (dir_fd, "broker.sock", 0);
+          unlinkat (base_fd, entry->d_name, AT_REMOVEDIR);
           close (dir_fd);
         }
 
@@ -1391,8 +1413,11 @@ bwrap_docker_resolve_layers (const char *reference,
 
       if (!renamed && (errno == ENOSYS || errno == EINVAL))
         {
-          /* No renameat2 on this kernel: refuse to replace anything. */
-          if (lstat (visible, &info) != 0 && errno == ENOENT)
+          /* No renameat2 here: refuse to replace anything, and say that the
+           * name is taken rather than that the call is missing. */
+          if (lstat (visible, &info) == 0)
+            errno = EEXIST;
+          else if (errno == ENOENT)
             renamed = rename (socket_dir, visible) == 0;
         }
 
