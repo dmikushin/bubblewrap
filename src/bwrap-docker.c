@@ -459,7 +459,9 @@ make_socket_dir (char **error)
       if (access (candidates[i], W_OK) != 0)
         continue;
 
-      template = xasprintf ("%s/bwrap-docker-XXXXXX", candidates[i]);
+      /* A hidden name: the directory is renamed to its visible name only
+       * after it is locked, so a sweep never sees an unlocked one. */
+      template = xasprintf ("%s/.bwrap-docker-tmp-XXXXXX", candidates[i]);
       if (mkdtemp (template) != NULL)
         return template;
 
@@ -475,13 +477,11 @@ make_socket_dir (char **error)
 
 
 /* Removes the socket directories of runs that were interrupted before their
- * broker connected. A directory belongs to a live run exactly while its
- * lock file is held: flock works across network namespaces and needs no
- * parsing of /proc, while a listing such as /proc/net/unix shows only the
- * sockets of the reader's own namespace and cannot be trusted here.
- *
- * A directory without a lock file is left alone: it may belong to a run
- * that is still setting up, or to a version that did not lock. */
+ * broker connected. A directory belongs to a live run exactly while it is
+ * locked: every run takes an flock on its directory before the directory
+ * becomes visible under its final name, so a sweep that can take the lock
+ * knows the run is gone. Locks work across network namespaces and need no
+ * parsing of /proc, which a listing such as /proc/net/unix would. */
 static void
 remove_stale_socket_dirs (void)
 {
@@ -506,32 +506,29 @@ remove_stale_socket_dirs (void)
       while ((entry = readdir (dir)) != NULL)
         {
           cleanup_free char *path = NULL;
-          cleanup_free char *lock_path = NULL;
           cleanup_free char *socket_path = NULL;
-          int lock_fd;
+          int dir_fd;
 
           if (strncmp (entry->d_name, "bwrap-docker-", 13) != 0)
             continue;
 
           path = xasprintf ("%s/%s", bases[i], entry->d_name);
-          lock_path = xasprintf ("%s/lock", path);
 
-          lock_fd = open (lock_path, O_RDWR | O_CLOEXEC);
-          if (lock_fd < 0)
-            continue; /* no lock file: not ours, or still being set up */
+          dir_fd = open (path, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+          if (dir_fd < 0)
+            continue;
 
-          if (flock (lock_fd, LOCK_EX | LOCK_NB) != 0)
+          if (flock (dir_fd, LOCK_EX | LOCK_NB) != 0)
             {
               /* somebody holds it: the run is alive */
-              close (lock_fd);
+              close (dir_fd);
               continue;
             }
 
           socket_path = xasprintf ("%s/broker.sock", path);
           unlink (socket_path);
-          unlink (lock_path);
           rmdir (path);
-          close (lock_fd);
+          close (dir_fd);
         }
 
       closedir (dir);
@@ -567,7 +564,6 @@ receive_layers (int     listen_fd,
                 int     stderr_fd,
                 char  **socket_dir,
                 char  **socket_path,
-                char  **lock_path,
                 char    *log,
                 size_t  log_size,
                 size_t *log_used,
@@ -645,12 +641,6 @@ receive_layers (int     listen_fd,
     {
       unlink (*socket_path);
       *socket_path = NULL;
-    }
-
-  if (*lock_path != NULL)
-    {
-      unlink (*lock_path);
-      *lock_path = NULL;
     }
 
   if (*socket_dir != NULL)
@@ -740,21 +730,6 @@ remove_socket_dir_on_signal (int signo)
   if (signal_socket_path[0] != '\0')
     unlink (signal_socket_path);
 
-  /* the lock file, whose name is the directory's plus "/lock" */
-  if (signal_socket_dir[0] != '\0')
-    {
-      char lock_path[PATH_MAX];
-      size_t length = strlen (signal_socket_dir);
-      static const char suffix[] = "/lock";
-
-      if (length + sizeof (suffix) <= sizeof (lock_path))
-        {
-          memcpy (lock_path, signal_socket_dir, length);
-          memcpy (lock_path + length, suffix, sizeof (suffix));
-          unlink (lock_path);
-        }
-    }
-
   for (attempt = 0; attempt < 20 && signal_socket_dir[0] != '\0'; attempt++)
     {
       struct timespec pause = { 0, 10 * 1000 * 1000 }; /* 10 ms */
@@ -812,13 +787,10 @@ note_socket_dir (const char *dir,
 
 static void
 remove_socket_dir (const char *dir,
-                   const char *socket_path,
-                   const char *lock_path)
+                   const char *socket_path)
 {
   if (socket_path != NULL)
     unlink (socket_path);
-  if (lock_path != NULL)
-    unlink (lock_path);
   if (dir != NULL)
     rmdir (dir);
 }
@@ -1270,7 +1242,6 @@ bwrap_docker_resolve_layers (const char *reference,
   size_t n_diff_ids = 0;
   cleanup_free char *socket_dir = NULL;
   cleanup_free char *socket_path = NULL;
-  cleanup_free char *lock_path = NULL;
   int lock_fd = -1;
   cleanup_free char *host_argument = NULL;
   cleanup_free char *mount_snapshotter = NULL;
@@ -1342,13 +1313,9 @@ bwrap_docker_resolve_layers (const char *reference,
   if (socket_dir == NULL)
     return -1;
 
-  socket_path = strconcat (socket_dir, "/broker.sock");
-  lock_path = strconcat (socket_dir, "/lock");
-  note_socket_dir (socket_dir, socket_path);
-
-  /* Held for as long as this run may still use the directory; a sweep that
-   * finds it free knows the run is gone. */
-  lock_fd = open (lock_path, O_RDWR | O_CREAT | O_CLOEXEC, 0600);
+  /* Locked while it still carries its hidden name, then renamed: a sweep
+   * never sees a directory of a live run that it could lock. */
+  lock_fd = open (socket_dir, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
   if (lock_fd < 0 || flock (lock_fd, LOCK_EX | LOCK_NB) != 0)
     {
       set_error (error, "locking the broker socket directory failed: %s",
@@ -1358,6 +1325,34 @@ bwrap_docker_resolve_layers (const char *reference,
       lock_fd = -1;
       goto out;
     }
+
+  {
+    const char *slash = strrchr (socket_dir, '/');
+    cleanup_free char *visible = NULL;
+
+    if (slash == NULL)
+      {
+        set_error (error, "the broker socket directory has no parent");
+        goto out;
+      }
+
+    visible = xasprintf ("%.*s/bwrap-docker-%s", (int) (slash - socket_dir),
+                         socket_dir, slash + 1 + strlen (".bwrap-docker-tmp-"));
+
+    if (rename (socket_dir, visible) != 0)
+      {
+        set_error (error, "renaming the broker socket directory failed: %s",
+                   strerror (errno));
+        goto out;
+      }
+
+    free (socket_dir);
+    socket_dir = visible;
+    visible = NULL;
+  }
+
+  socket_path = strconcat (socket_dir, "/broker.sock");
+  note_socket_dir (socket_dir, socket_path);
 
   listen_fd = socket (AF_UNIX, SOCK_STREAM, 0);
   if (listen_fd < 0)
@@ -1488,7 +1483,7 @@ bwrap_docker_resolve_layers (const char *reference,
   exec_pipe[0] = -1;
 
   rc = receive_layers (listen_fd, stderr_pipe[0], &socket_dir, &socket_path,
-                       &lock_path, broker_log, sizeof (broker_log),
+                       broker_log, sizeof (broker_log),
                        &log_used, layer_fds, max_layers, n_layers, error);
 
   /* Whatever the broker said is the explanation of a failure. */
@@ -1563,7 +1558,7 @@ out:
     close (listen_fd);
 
   signal_child = -1;
-  remove_socket_dir (socket_dir, socket_path, lock_path);
+  remove_socket_dir (socket_dir, socket_path);
   if (lock_fd >= 0)
     close (lock_fd);
   disarm_socket_dir_cleanup ();

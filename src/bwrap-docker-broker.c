@@ -794,7 +794,7 @@ main (int argc, char **argv)
     {
       fprintf (stderr,
                "broker: the metadata of the snapshot database could not be read "
-               "again after %d attempts; the database is being written\n",
+               "again after %d attempts; it is being written, or it is damaged\n",
                attempt);
       return 3;
     }
