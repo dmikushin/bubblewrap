@@ -2241,7 +2241,7 @@ parent_dir (const char *path)
   return parent;
 }
 
-/* Whether path is a directory on a tmpfs. */
+/* Whether path is a directory on a tmpfs that this user may write to. */
 static bool
 is_tmpfs_directory (const char *path)
 {
@@ -2250,7 +2250,13 @@ is_tmpfs_directory (const char *path)
   if (statfs (path, &info) != 0)
     return false;
 
-  return (unsigned long) info.f_type == (unsigned long) TMPFS_MAGIC;
+  if ((unsigned long) info.f_type != (unsigned long) TMPFS_MAGIC)
+    return false;
+
+  /* A tmpfs that belongs to somebody else, /run for instance, is no use
+   * here, and failing on it instead of trying the next candidate would
+   * make the caller pay for a directory it never chose. */
+  return access (path, W_OK | X_OK) == 0;
 }
 
 /* Where the host key is generated: a per-user directory on a tmpfs, so that

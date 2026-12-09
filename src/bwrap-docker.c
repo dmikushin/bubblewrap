@@ -645,6 +645,7 @@ docker_capture (const char *const *argv,
   size_t diagnostics_used = 0;
   int status = 0;
   int exec_errno = 0;
+  int reaped = 0;
   ssize_t got;
   struct pollfd fds[2];
   int open_fds = 2;
@@ -712,7 +713,9 @@ docker_capture (const char *const *argv,
 
   /* Both pipes are drained in one loop: a child that fills the stderr pipe
    * while its stdout is still open would block forever if we read one to
-   * EOF first. */
+   * EOF first. Once docker itself has exited, whatever a descendant of it
+   * still holds open must not keep us waiting either: the loop then takes
+   * what is there and stops. */
   fds[0].fd = out_pipe[0];
   fds[0].events = POLLIN;
   fds[1].fd = err_pipe[0];
@@ -722,14 +725,28 @@ docker_capture (const char *const *argv,
     {
       int ready;
       int i;
+      int exited;
 
-      ready = poll (fds, 2, -1);
+      if (reaped == 0)
+        {
+          pid_t got_pid = waitpid (child, &status, WNOHANG);
+
+          if (got_pid == child)
+            reaped = 1;
+        }
+
+      exited = reaped != 0;
+
+      ready = poll (fds, 2, exited ? 0 : -1);
       if (ready == -1)
         {
           if (errno == EINTR)
             continue;
           break;
         }
+
+      if (ready == 0 && exited)
+        break;
 
       for (i = 0; i < 2; i++)
         {
@@ -783,8 +800,9 @@ docker_capture (const char *const *argv,
   if (fds[1].fd != -1)
     close (fds[1].fd);
 
-  while (waitpid (child, &status, 0) == -1 && errno == EINTR)
-    ;
+  if (reaped == 0)
+    while (waitpid (child, &status, 0) == -1 && errno == EINTR)
+      ;
 
   if (exec_errno != 0)
     return set_error (error, "%s could not be started: %s", argv[0],
@@ -798,6 +816,10 @@ docker_capture (const char *const *argv,
              (diagnostics[diagnostics_used - 1] == '\n' ||
               diagnostics[diagnostics_used - 1] == '\r'))
         diagnostics[--diagnostics_used] = '\0';
+
+      if (WIFSIGNALED (status))
+        return set_error (error, "docker %s was killed by signal %d", command,
+                          WTERMSIG (status));
 
       if (diagnostics != NULL && diagnostics[0] != '\0')
         return set_error (error, "docker %s failed: %s", command, diagnostics);
