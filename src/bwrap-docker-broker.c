@@ -163,6 +163,22 @@ label_value (const unsigned char *blob, uint32_t size, const char *key)
 }
 
 static void
+free_records (void)
+{
+  size_t i;
+
+  for (i = 0; i < n_records; i++)
+    {
+      free (records[i].key);
+      free (records[i].parent);
+      free (records[i].image_ref);
+      free (records[i].image_layers);
+    }
+
+  n_records = 0;
+}
+
+static void
 add_record (const char *key,
             const unsigned char *id_value, uint32_t id_size,
             const unsigned char *parent_value, uint32_t parent_size,
@@ -546,38 +562,58 @@ meta_checksum (const Meta *meta)
  * the one with the higher transaction id and a correct checksum. Reading
  * only page 0 can walk a root whose pages containerd has already freed. */
 static int
+read_meta_page (int   fd,
+                off_t offset,
+                Meta *meta)
+{
+  unsigned char page[4096];
+
+  if (pread (fd, page, sizeof (page), offset) != (ssize_t) sizeof (page))
+    return -1;
+
+  memcpy (meta, page + sizeof (PageHeader), sizeof (*meta));
+
+  if (meta->magic != BOLT_MAGIC || meta->version != 2)
+    return -1;
+
+  if (meta_checksum (meta) != meta->checksum)
+    return -1;
+
+  return 0;
+}
+
+static int
 read_meta (int   fd,
            Meta *meta_out)
 {
-  unsigned char page[4096];
-  Meta candidates[2];
-  int found = 0;
-  int i;
+  Meta first;
+  Meta second;
+  int have_first;
+  int have_second;
 
-  for (i = 0; i < 2; i++)
-    {
-      Meta meta;
-
-      if (pread (fd, page, sizeof (page), (off_t) i * 4096) != (ssize_t) sizeof (page))
-        continue;
-
-      memcpy (&meta, page + sizeof (PageHeader), sizeof (meta));
-
-      if (meta.magic != BOLT_MAGIC || meta.version != 2)
-        continue;
-
-      if (meta_checksum (&meta) != meta.checksum)
-        continue;
-
-      candidates[found++] = meta;
-    }
-
-  if (found == 0)
+  /* The second meta page is page 1, which starts at the page size of the
+   * database - 4096 on most hosts, but 16 KiB or 64 KiB on others. Take the
+   * page size from page 0 even when only its magic and version are sound. */
+  if (pread (fd, &first, sizeof (first), (off_t) sizeof (PageHeader)) !=
+      (ssize_t) sizeof (first))
     return -1;
 
-  *meta_out = candidates[0];
-  if (found == 2 && candidates[1].txid > candidates[0].txid)
-    *meta_out = candidates[1];
+  have_first = first.magic == BOLT_MAGIC && first.version == 2 &&
+               meta_checksum (&first) == first.checksum;
+
+  if (first.magic != BOLT_MAGIC || first.page_size < 512 ||
+      first.page_size > 1024 * 1024)
+    return have_first ? (*meta_out = first, 0) : -1;
+
+  have_second = read_meta_page (fd, (off_t) first.page_size, &second) == 0;
+
+  if (!have_first && !have_second)
+    return -1;
+
+  if (have_first && (!have_second || first.txid >= second.txid))
+    *meta_out = first;
+  else
+    *meta_out = second;
 
   return 0;
 }
@@ -632,107 +668,109 @@ main (int argc, char **argv)
   (void) meta_page;
 
   /* containerd may be writing while we read: a walk over a root that was
-   * just replaced can come back empty, so try again a few times. */
+   * just replaced can come back empty or partial, so the whole resolution -
+   * meta page, walk and chain lookup - is tried again before the image is
+   * blamed for not being unpacked. */
   for (attempt = 0; attempt < 5; attempt++)
     {
+      size_t n_diff_ids = (size_t) (argc - 4);
+      size_t layer;
+      char chain_id[128];
+      char digest[65];
+      int resolved = 1;
+
+      if (attempt > 0)
+        {
+          struct timespec pause = { 0, 50 * 1000 * 1000 }; /* 50 ms */
+
+          nanosleep (&pause, NULL);
+
+          if (read_meta (db_fd, &meta) != 0)
+            break;
+
+          page_size = meta.page_size;
+          free_records ();
+        }
+
       n_records = 0;
       find_snapshots_bucket (meta.root_pgid, 0, 0);
+      fprintf (stderr, "broker: %zu snapshot records\n", n_records);
 
-      if (n_records > 0)
+      if (n_diff_ids == 0 || n_diff_ids > 512)
+        {
+          fprintf (stderr, "broker: %zu diff ids were given\n", n_diff_ids);
+          return 2;
+        }
+
+      chain_length = 0;
+      snprintf (chain_id, sizeof (chain_id), "%s", argv[4]);
+
+      for (layer = 0; layer < n_diff_ids && chain_length < 512; layer++)
+        {
+          const char *diff_id = argv[4 + layer];
+          const Record *record = NULL;
+          size_t wanted_length;
+
+          if (layer > 0)
+            {
+              char material[256];
+
+              snprintf (material, sizeof (material), "%s %s", chain_id, diff_id);
+              sha256_hex (material, strlen (material), digest);
+              snprintf (chain_id, sizeof (chain_id), "sha256:%s", digest);
+            }
+          else
+            {
+              snprintf (chain_id, sizeof (chain_id), "%s", diff_id);
+            }
+
+          wanted_length = strlen (chain_id);
+
+          for (i = 0; i < n_records && record == NULL; i++)
+            {
+              size_t key_length = strlen (records[i].key);
+
+              if (key_length < wanted_length)
+                continue;
+              if (strcmp (records[i].key + key_length - wanted_length, chain_id) != 0)
+                continue;
+              if (key_length > wanted_length &&
+                  records[i].key[key_length - wanted_length - 1] != '/')
+                continue;
+
+              record = &records[i];
+            }
+
+          if (record == NULL)
+            {
+              resolved = 0;
+              break;
+            }
+
+          /* the top-most layer has to come first */
+          memmove (&chain_ids[1], &chain_ids[0], chain_length * sizeof (chain_ids[0]));
+          chain_ids[0] = record;
+          chain_length++;
+        }
+
+      if (resolved)
         break;
 
-      {
-        struct timespec pause = { 0, 50 * 1000 * 1000 }; /* 50 ms */
-
-        nanosleep (&pause, NULL);
-      }
-
-      if (read_meta (db_fd, &meta) != 0)
-        break;
-
-      page_size = meta.page_size;
+      if (attempt == 4)
+        {
+          fprintf (stderr,
+                   "broker: no snapshot for layer %zu of the image (chain id %s); "
+                   "no snapshot of the daemon matches it: the layers of the image are not unpacked\n"
+                   "(run \"docker create <image>\" once), or the daemon names its snapshots differently\n",
+                   layer, chain_id);
+          return 3;
+        }
     }
 
-  fprintf (stderr, "broker: %zu snapshot records\n", n_records);
+  for (i = 0; i < chain_length; i++)
+    chain[i] = chain_ids[i];
 
-  /* The layers of the image, named by the chain id of each step: the diff id
-   * of the first layer, and for every further layer the SHA-256 of the
-   * previous chain id, a space and its own diff id - the naming containerd
-   * uses for the snapshots of an unpacked image. Resolving from the diff ids
-   * of the image itself means an image that was committed or built works
-   * like a pulled one, and that a label left on the snapshots of an older
-   * image whose tag has moved can never win. */
-  {
-    size_t n_diff_ids = (size_t) (argc - 4);
-    size_t layer;
-    char chain_id[128];
-    char digest[65];
-
-    if (n_diff_ids == 0 || n_diff_ids > 512)
-      {
-        fprintf (stderr, "broker: %zu diff ids were given\n", n_diff_ids);
-        return 2;
-      }
-
-    snprintf (chain_id, sizeof (chain_id), "%s", argv[4]);
-
-    for (layer = 0; layer < n_diff_ids && chain_length < 512; layer++)
-      {
-        const char *diff_id = argv[4 + layer];
-        const Record *record = NULL;
-        size_t wanted_length;
-
-        if (layer > 0)
-          {
-            char material[256];
-
-            snprintf (material, sizeof (material), "%s %s", chain_id, diff_id);
-            sha256_hex (material, strlen (material), digest);
-            snprintf (chain_id, sizeof (chain_id), "sha256:%s", digest);
-          }
-        else
-          {
-            snprintf (chain_id, sizeof (chain_id), "%s", diff_id);
-          }
-
-        wanted_length = strlen (chain_id);
-
-        for (i = 0; i < n_records && record == NULL; i++)
-          {
-            size_t key_length = strlen (records[i].key);
-
-            if (key_length < wanted_length)
-              continue;
-            if (strcmp (records[i].key + key_length - wanted_length, chain_id) != 0)
-              continue;
-            if (key_length > wanted_length &&
-                records[i].key[key_length - wanted_length - 1] != '/')
-              continue;
-
-            record = &records[i];
-          }
-
-        if (record == NULL)
-          {
-            fprintf (stderr,
-                     "broker: no snapshot for layer %zu of the image (chain id %s); "
-                     "no snapshot of the daemon matches it: the layers of the image are not unpacked\n"
-                     "(run \"docker create <image>\" once), or the daemon names its snapshots differently\n",
-                     layer, chain_id);
-            return 3;
-          }
-
-        /* the top-most layer has to come first */
-        memmove (&chain_ids[1], &chain_ids[0], chain_length * sizeof (chain_ids[0]));
-        chain_ids[0] = record;
-        chain_length++;
-      }
-
-    for (i = 0; i < chain_length; i++)
-      chain[i] = chain_ids[i];
-
-    fprintf (stderr, "broker: %zu layers, top-most first\n", chain_length);
-  }
+  fprintf (stderr, "broker: %zu layers, top-most first\n", chain_length);
 
   for (i = 0; i < chain_length; i++)
     {

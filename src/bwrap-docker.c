@@ -750,6 +750,8 @@ docker_capture (const char *const *argv,
   int status = 0;
   int exec_errno = 0;
   int reaped = 0;
+  pid_t parent_pid = getpid ();
+  size_t i;
   ssize_t got;
   struct pollfd fds[2];
   int open_fds = 2;
@@ -788,6 +790,19 @@ docker_capture (const char *const *argv,
 
   if (child == 0)
     {
+      /* This child must not act for its parent, and must not outlive it:
+       * an interrupt in a hung docker inspect would otherwise leave it
+       * behind. */
+      signal_child = -1;
+      signal_socket_dir[0] = '\0';
+      signal_socket_path[0] = '\0';
+      for (i = 0; i < sizeof (cleanup_signals) / sizeof (cleanup_signals[0]); i++)
+        signal (cleanup_signals[i], SIG_DFL);
+
+      prctl (PR_SET_PDEATHSIG, SIGKILL);
+      if (getppid () != parent_pid)
+        _exit (1);
+
       close (out_pipe[0]);
       close (err_pipe[0]);
       close (exec_pipe[0]);
@@ -828,7 +843,6 @@ docker_capture (const char *const *argv,
   while (open_fds > 0)
     {
       int ready;
-      int i;
       int exited;
 
       if (reaped == 0)

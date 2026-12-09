@@ -169,8 +169,6 @@ main (int    argc,
 
   if (docker.image != NULL)
     {
-      bwrap_docker_install_interrupt_cleanup ();
-
       if (geteuid () != getuid ())
         {
           fprintf (stderr,
@@ -179,6 +177,8 @@ main (int    argc,
           bwrap_options_free (opts);
           return 1;
         }
+
+      bwrap_docker_install_interrupt_cleanup ();
 
       /* The environment of the image goes in front of the operations the
        * command line recorded, so that --setenv still wins. */
