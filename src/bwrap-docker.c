@@ -471,6 +471,91 @@ make_socket_dir (char **error)
   return NULL;
 }
 
+
+/* Whether the socket at this path is in use. /proc/net/unix lists every
+ * unix socket of the machine with its path, which is what tells a socket
+ * somebody listens on from one whose owner is gone; the inode in
+ * /proc/<pid>/fd is the one of sockfs and has nothing to do with the inode
+ * of the file. Connecting instead would steal the connection from a broker
+ * that is waiting for it. */
+static bool
+socket_is_in_use (const char *socket_path)
+{
+  FILE *listing = fopen ("/proc/net/unix", "r");
+  char line[1024];
+  bool in_use = false;
+
+  if (listing == NULL)
+    return true; /* cannot tell: leave it alone */
+
+  while (!in_use && fgets (line, sizeof (line), listing) != NULL)
+    {
+      char *path = strrchr (line, ' ');
+
+      if (path == NULL)
+        continue;
+
+      path++;
+      path[strcspn (path, "\r\n")] = '\0';
+
+      if (strcmp (path, socket_path) == 0)
+        in_use = true;
+    }
+
+  fclose (listing);
+  return in_use;
+}
+
+/* Removes the socket directories of runs that were interrupted before their
+ * broker connected. A directory without a socket file is left alone: it may
+ * belong to a run that is still setting up. */
+static void
+remove_stale_socket_dirs (void)
+{
+  const char *bases[] = { getenv ("XDG_RUNTIME_DIR"), NULL };
+  cleanup_free char *run_user = xasprintf ("/run/user/%u", (unsigned) getuid ());
+  size_t i;
+
+  bases[1] = run_user;
+
+  for (i = 0; i < sizeof (bases) / sizeof (bases[0]); i++)
+    {
+      DIR *dir;
+      struct dirent *entry;
+
+      if (bases[i] == NULL || bases[i][0] != '/')
+        continue;
+
+      dir = opendir (bases[i]);
+      if (dir == NULL)
+        continue;
+
+      while ((entry = readdir (dir)) != NULL)
+        {
+          cleanup_free char *path = NULL;
+          cleanup_free char *socket_path = NULL;
+          struct stat info;
+
+          if (strncmp (entry->d_name, "bwrap-docker-", 13) != 0)
+            continue;
+
+          path = xasprintf ("%s/%s", bases[i], entry->d_name);
+          socket_path = xasprintf ("%s/broker.sock", path);
+
+          if (lstat (socket_path, &info) != 0 || !S_ISSOCK (info.st_mode))
+            continue;
+
+          if (socket_is_in_use (socket_path))
+            continue;
+
+          unlink (socket_path);
+          rmdir (path);
+        }
+
+      closedir (dir);
+    }
+}
+
 static const char *
 broker_path (void)
 {
@@ -1241,6 +1326,8 @@ bwrap_docker_resolve_layers (const char *reference,
 
   if (image_diff_ids (reference, &diff_ids, &n_diff_ids, error) != 0)
     return -1;
+
+  remove_stale_socket_dirs ();
 
   socket_dir = make_socket_dir (error);
   if (socket_dir == NULL)

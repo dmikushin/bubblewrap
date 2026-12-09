@@ -603,7 +603,26 @@ read_meta (int   fd,
 
   if (first.magic != BOLT_MAGIC || first.page_size < 512 ||
       first.page_size > 1024 * 1024)
-    return have_first ? (*meta_out = first, 0) : -1;
+    {
+      /* Page 0 is damaged, so the page size is unknown; page 1 can still be
+       * found at one of the page sizes a bolt database is created with. */
+      static const uint32_t candidates[] = { 4096, 16384, 65536 };
+      size_t c;
+
+      for (c = 0; c < sizeof (candidates) / sizeof (candidates[0]); c++)
+        {
+          if (read_meta_page (fd, (off_t) candidates[c], &second) != 0)
+            continue;
+
+          if (second.page_size != candidates[c])
+            continue;
+
+          *meta_out = second;
+          return 0;
+        }
+
+      return have_first ? (*meta_out = first, 0) : -1;
+    }
 
   have_second = read_meta_page (fd, (off_t) first.page_size, &second) == 0;
 
@@ -631,6 +650,9 @@ main (int argc, char **argv)
   size_t chain_length = 0;
   size_t i;
   int attempt;
+  int resolved = 0;
+  size_t missing_layer = 0;
+  char missing_chain_id[128] = "";
   int fds[512];
   char path[PATH_MAX];
   struct msghdr message;
@@ -677,19 +699,22 @@ main (int argc, char **argv)
       size_t layer;
       char chain_id[128];
       char digest[65];
-      int resolved = 1;
+
+      resolved = 1;
 
       if (attempt > 0)
         {
           struct timespec pause = { 0, 50 * 1000 * 1000 }; /* 50 ms */
 
           nanosleep (&pause, NULL);
+          free_records ();
 
+          /* A meta page that cannot be read is the torn write these retries
+           * exist for; try again rather than give up with what we have. */
           if (read_meta (db_fd, &meta) != 0)
-            break;
+            continue;
 
           page_size = meta.page_size;
-          free_records ();
         }
 
       n_records = 0;
@@ -744,6 +769,8 @@ main (int argc, char **argv)
           if (record == NULL)
             {
               resolved = 0;
+              missing_layer = layer;
+              snprintf (missing_chain_id, sizeof (missing_chain_id), "%s", chain_id);
               break;
             }
 
@@ -755,16 +782,27 @@ main (int argc, char **argv)
 
       if (resolved)
         break;
+    }
 
-      if (attempt == 4)
-        {
-          fprintf (stderr,
-                   "broker: no snapshot for layer %zu of the image (chain id %s); "
-                   "no snapshot of the daemon matches it: the layers of the image are not unpacked\n"
-                   "(run \"docker create <image>\" once), or the daemon names its snapshots differently\n",
-                   layer, chain_id);
-          return 3;
-        }
+  if (n_records == 0)
+    {
+      fprintf (stderr,
+               "broker: the snapshot database could not be walked (page size %u, root page %"
+               PRIu64 "); the image is not at fault\n",
+               page_size, meta.root_pgid);
+      return 3;
+    }
+
+  /* Never continue with a partial chain: a sandbox booted from the base
+   * layer of an image without its upper layers would be silently wrong. */
+  if (!resolved)
+    {
+      fprintf (stderr,
+               "broker: no snapshot for layer %zu of the image (chain id %s); "
+               "no snapshot of the daemon matches it: the layers of the image are not unpacked\n"
+               "(run \"docker create <image>\" once), or the daemon names its snapshots differently\n",
+               missing_layer, missing_chain_id);
+      return 3;
     }
 
   for (i = 0; i < chain_length; i++)
