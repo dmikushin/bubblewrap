@@ -18,6 +18,7 @@
 #include <pwd.h>
 #include <poll.h>
 #include <signal.h>
+#include <time.h>
 #include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -617,6 +618,76 @@ receive_layers (int     listen_fd,
   return 0;
 }
 
+/* The directory of the broker socket must not stay behind when bwrap is
+ * interrupted: the normal paths remove it, a signal does not get there. */
+static char signal_socket_dir[PATH_MAX];
+static char signal_socket_path[PATH_MAX];
+static volatile pid_t signal_child = -1;
+static struct sigaction saved_signal_actions[3];
+static const int cleanup_signals[] = { SIGINT, SIGTERM, SIGHUP };
+
+static void
+remove_socket_dir_on_signal (int signo)
+{
+  int attempt;
+
+  /* kill, waitpid, unlink, rmdir and nanosleep are all safe to call from a
+   * signal handler. The docker command has to go first: while it lives, the
+   * daemon may still be setting up the bind mount of this directory and
+   * would create it again right after we removed it. */
+  if (signal_child > 0)
+    {
+      kill (signal_child, SIGKILL);
+      while (waitpid (signal_child, NULL, 0) == -1 && errno == EINTR)
+        ;
+    }
+
+  if (signal_socket_path[0] != '\0')
+    unlink (signal_socket_path);
+
+  for (attempt = 0; attempt < 20 && signal_socket_dir[0] != '\0'; attempt++)
+    {
+      struct timespec pause = { 0, 10 * 1000 * 1000 }; /* 10 ms */
+
+      if (rmdir (signal_socket_dir) == 0 || errno == ENOENT)
+        break;
+
+      nanosleep (&pause, NULL);
+    }
+
+  _exit (128 + signo);
+}
+
+static void
+arm_socket_dir_cleanup (const char *dir,
+                        const char *path)
+{
+  struct sigaction action;
+  size_t i;
+
+  snprintf (signal_socket_dir, sizeof (signal_socket_dir), "%s", dir);
+  snprintf (signal_socket_path, sizeof (signal_socket_path), "%s", path);
+
+  memset (&action, 0, sizeof (action));
+  action.sa_handler = remove_socket_dir_on_signal;
+  sigemptyset (&action.sa_mask);
+
+  for (i = 0; i < sizeof (cleanup_signals) / sizeof (cleanup_signals[0]); i++)
+    sigaction (cleanup_signals[i], &action, &saved_signal_actions[i]);
+}
+
+static void
+disarm_socket_dir_cleanup (void)
+{
+  size_t i;
+
+  for (i = 0; i < sizeof (cleanup_signals) / sizeof (cleanup_signals[0]); i++)
+    sigaction (cleanup_signals[i], &saved_signal_actions[i], NULL);
+
+  signal_socket_dir[0] = '\0';
+  signal_socket_path[0] = '\0';
+}
+
 static void
 remove_socket_dir (const char *dir,
                    const char *socket_path)
@@ -737,7 +808,12 @@ docker_capture (const char *const *argv,
 
       exited = reaped != 0;
 
-      ready = poll (fds, 2, exited ? 0 : -1);
+      /* A bounded wait, not an endless one: SIGCHLD is ignored by default,
+       * so the exit of docker does not interrupt poll() - the kernel
+       * restarts it - and a descendant that keeps the pipes open would
+       * otherwise hold us until it exits. Re-checking whether docker is
+       * gone every few milliseconds is what ends the wait. */
+      ready = poll (fds, 2, exited ? 0 : 50);
       if (ready == -1)
         {
           if (errno == EINTR)
@@ -1121,6 +1197,7 @@ bwrap_docker_resolve_layers (const char *reference,
     return -1;
 
   socket_path = strconcat (socket_dir, "/broker.sock");
+  arm_socket_dir_cleanup (socket_dir, socket_path);
 
   listen_fd = socket (AF_UNIX, SOCK_STREAM, 0);
   if (listen_fd < 0)
@@ -1209,6 +1286,7 @@ bwrap_docker_resolve_layers (const char *reference,
 
   close (stderr_pipe[1]);
   stderr_pipe[1] = -1;
+  signal_child = child;
 
   rc = receive_layers (listen_fd, stderr_pipe[0], broker_log, sizeof (broker_log),
                        &log_used, layer_fds, max_layers, n_layers, error);
@@ -1225,6 +1303,7 @@ bwrap_docker_resolve_layers (const char *reference,
     }
   broker_log[log_used] = '\0';
 
+  signal_child = -1;
   while (waitpid (child, &status, 0) == -1 && errno == EINTR)
     ;
   child = -1;
@@ -1275,6 +1354,8 @@ out:
   if (listen_fd >= 0)
     close (listen_fd);
 
+  signal_child = -1;
   remove_socket_dir (socket_dir, socket_path);
+  disarm_socket_dir_cleanup ();
   return rc;
 }
