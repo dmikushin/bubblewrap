@@ -169,6 +169,8 @@ main (int    argc,
 
   if (docker.image != NULL)
     {
+      bwrap_docker_install_interrupt_cleanup ();
+
       if (geteuid () != getuid ())
         {
           fprintf (stderr,

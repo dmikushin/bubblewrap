@@ -24,6 +24,7 @@
 #include <inttypes.h>
 #include <limits.h>
 #include <stdint.h>
+#include <time.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -522,6 +523,65 @@ sha256_hex (const char *data, size_t length, char *out /* 65 bytes */)
   out[64] = '\0';
 }
 
+
+/* The checksum bolt stores in a meta page: FNV-1a over everything before
+ * the checksum field. */
+static uint64_t
+meta_checksum (const Meta *meta)
+{
+  const unsigned char *bytes = (const unsigned char *) meta;
+  uint64_t hash = 14695981039346656037ull;
+  size_t i;
+
+  for (i = 0; i < offsetof (Meta, checksum); i++)
+    {
+      hash ^= bytes[i];
+      hash *= 1099511628211ull;
+    }
+
+  return hash;
+}
+
+/* Bolt keeps two meta pages and writes them alternately; the valid one is
+ * the one with the higher transaction id and a correct checksum. Reading
+ * only page 0 can walk a root whose pages containerd has already freed. */
+static int
+read_meta (int   fd,
+           Meta *meta_out)
+{
+  unsigned char page[4096];
+  Meta candidates[2];
+  int found = 0;
+  int i;
+
+  for (i = 0; i < 2; i++)
+    {
+      Meta meta;
+
+      if (pread (fd, page, sizeof (page), (off_t) i * 4096) != (ssize_t) sizeof (page))
+        continue;
+
+      memcpy (&meta, page + sizeof (PageHeader), sizeof (meta));
+
+      if (meta.magic != BOLT_MAGIC || meta.version != 2)
+        continue;
+
+      if (meta_checksum (&meta) != meta.checksum)
+        continue;
+
+      candidates[found++] = meta;
+    }
+
+  if (found == 0)
+    return -1;
+
+  *meta_out = candidates[0];
+  if (found == 2 && candidates[1].txid > candidates[0].txid)
+    *meta_out = candidates[1];
+
+  return 0;
+}
+
 int
 main (int argc, char **argv)
 {
@@ -534,6 +594,7 @@ main (int argc, char **argv)
   const Record *chain_ids[512];
   size_t chain_length = 0;
   size_t i;
+  int attempt;
   int fds[512];
   char path[PATH_MAX];
   struct msghdr message;
@@ -560,23 +621,38 @@ main (int argc, char **argv)
       return 1;
     }
 
-  if (pread (db_fd, meta_page, sizeof (meta_page), 0) != (ssize_t) sizeof (meta_page))
+  if (read_meta (db_fd, &meta) != 0)
     {
-      /* A short read leaves errno untouched, so say what happened. */
-      fprintf (stderr, "%s is too short to be a metadata database\n", argv[1]);
+      fprintf (stderr, "%s has no valid bolt meta page\n", argv[1]);
       return 1;
     }
 
-  memcpy (&meta, meta_page + sizeof (PageHeader), sizeof (meta));
-  if (meta.magic != BOLT_MAGIC)
-    {
-      fprintf (stderr, "%s is not a bolt database\n", argv[1]);
-      return 1;
-    }
   page_size = meta.page_size;
   (void) header;
+  (void) meta_page;
 
-  find_snapshots_bucket (meta.root_pgid, 0, 0);
+  /* containerd may be writing while we read: a walk over a root that was
+   * just replaced can come back empty, so try again a few times. */
+  for (attempt = 0; attempt < 5; attempt++)
+    {
+      n_records = 0;
+      find_snapshots_bucket (meta.root_pgid, 0, 0);
+
+      if (n_records > 0)
+        break;
+
+      {
+        struct timespec pause = { 0, 50 * 1000 * 1000 }; /* 50 ms */
+
+        nanosleep (&pause, NULL);
+      }
+
+      if (read_meta (db_fd, &meta) != 0)
+        break;
+
+      page_size = meta.page_size;
+    }
+
   fprintf (stderr, "broker: %zu snapshot records\n", n_records);
 
   /* The layers of the image, named by the chain id of each step: the diff id

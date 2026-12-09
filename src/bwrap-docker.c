@@ -18,6 +18,7 @@
 #include <pwd.h>
 #include <poll.h>
 #include <signal.h>
+#include <sys/prctl.h>
 #include <time.h>
 #include <stdarg.h>
 #include <stdio.h>
@@ -497,6 +498,8 @@ broker_path (void)
 static int
 receive_layers (int     listen_fd,
                 int     stderr_fd,
+                char  **socket_dir,
+                char  **socket_path,
                 char    *log,
                 size_t  log_size,
                 size_t *log_used,
@@ -568,6 +571,20 @@ receive_layers (int     listen_fd,
     return set_error (error, "accepting the broker connection failed: %s",
                       strerror (errno));
 
+  /* The broker is connected, so the socket and its directory can go now:
+   * nothing has to survive until the end of the call. */
+  if (*socket_path != NULL)
+    {
+      unlink (*socket_path);
+      *socket_path = NULL;
+    }
+
+  if (*socket_dir != NULL)
+    {
+      rmdir (*socket_dir);
+      *socket_dir = NULL;
+    }
+
   memset (&message, 0, sizeof (message));
   iov.iov_base = payload;
   iov.iov_len = sizeof (payload) - 1;
@@ -618,12 +635,16 @@ receive_layers (int     listen_fd,
   return 0;
 }
 
-/* The directory of the broker socket must not stay behind when bwrap is
- * interrupted: the normal paths remove it, a signal does not get there. */
+/* The directory of the broker socket and the docker command that uses it.
+ * A program that owns its process - the command line tool - may ask for
+ * them to be taken down when it is interrupted; a library must not touch
+ * the signal dispositions of the process it runs in, and a program with
+ * several threads cannot share one slot per process anyway. */
 static char signal_socket_dir[PATH_MAX];
 static char signal_socket_path[PATH_MAX];
 static volatile pid_t signal_child = -1;
 static struct sigaction saved_signal_actions[3];
+static int cleanup_armed;
 static const int cleanup_signals[] = { SIGINT, SIGTERM, SIGHUP };
 
 static void
@@ -658,15 +679,11 @@ remove_socket_dir_on_signal (int signo)
   _exit (128 + signo);
 }
 
-static void
-arm_socket_dir_cleanup (const char *dir,
-                        const char *path)
+void
+bwrap_docker_install_interrupt_cleanup (void)
 {
   struct sigaction action;
   size_t i;
-
-  snprintf (signal_socket_dir, sizeof (signal_socket_dir), "%s", dir);
-  snprintf (signal_socket_path, sizeof (signal_socket_path), "%s", path);
 
   memset (&action, 0, sizeof (action));
   action.sa_handler = remove_socket_dir_on_signal;
@@ -674,6 +691,8 @@ arm_socket_dir_cleanup (const char *dir,
 
   for (i = 0; i < sizeof (cleanup_signals) / sizeof (cleanup_signals[0]); i++)
     sigaction (cleanup_signals[i], &action, &saved_signal_actions[i]);
+
+  cleanup_armed = 1;
 }
 
 static void
@@ -681,11 +700,25 @@ disarm_socket_dir_cleanup (void)
 {
   size_t i;
 
+  if (!cleanup_armed)
+    return;
+
   for (i = 0; i < sizeof (cleanup_signals) / sizeof (cleanup_signals[0]); i++)
     sigaction (cleanup_signals[i], &saved_signal_actions[i], NULL);
 
+  cleanup_armed = 0;
   signal_socket_dir[0] = '\0';
   signal_socket_path[0] = '\0';
+}
+
+/* Remembers what an interrupt has to take down; harmless when nobody
+ * installed the handler. */
+static void
+note_socket_dir (const char *dir,
+                 const char *path)
+{
+  snprintf (signal_socket_dir, sizeof (signal_socket_dir), "%s", dir);
+  snprintf (signal_socket_path, sizeof (signal_socket_path), "%s", path);
 }
 
 static void
@@ -1141,8 +1174,11 @@ bwrap_docker_resolve_layers (const char *reference,
   struct sockaddr_un address;
   int listen_fd = -1;
   pid_t child = -1;
+  pid_t parent_pid = getpid ();
   int status = 0;
   int stderr_pipe[2] = {-1, -1};
+  int exec_pipe[2] = {-1, -1};
+  int exec_errno = 0;
   char broker_log[4096];
   size_t log_used = 0;
   int rc = -1;
@@ -1197,7 +1233,7 @@ bwrap_docker_resolve_layers (const char *reference,
     return -1;
 
   socket_path = strconcat (socket_dir, "/broker.sock");
-  arm_socket_dir_cleanup (socket_dir, socket_path);
+  note_socket_dir (socket_dir, socket_path);
 
   listen_fd = socket (AF_UNIX, SOCK_STREAM, 0);
   if (listen_fd < 0)
@@ -1225,6 +1261,12 @@ bwrap_docker_resolve_layers (const char *reference,
   if (pipe (stderr_pipe) != 0)
     {
       set_error (error, "creating a pipe failed: %s", strerror (errno));
+      goto out;
+    }
+
+  if (pipe2 (exec_pipe, O_CLOEXEC) != 0)
+    {
+      set_error (error, "creating the exec pipe failed: %s", strerror (errno));
       goto out;
     }
 
@@ -1274,21 +1316,55 @@ bwrap_docker_resolve_layers (const char *reference,
           cursor += length + (end != NULL ? 1 : 0);
         }
 
+      /* This child must not act for its parent: an interrupt that arrives
+       * before exec would otherwise run the handler and remove the socket
+       * directory the parent is still waiting on. */
+      signal_child = -1;
+      signal_socket_dir[0] = '\0';
+      signal_socket_path[0] = '\0';
+      close (exec_pipe[0]);
+      for (i = 0; i < sizeof (cleanup_signals) / sizeof (cleanup_signals[0]); i++)
+        signal (cleanup_signals[i], SIG_DFL);
+
       close (listen_fd);
       close (stderr_pipe[0]);
       dup2 (stderr_pipe[1], STDERR_FILENO);
       if (stderr_pipe[1] > 2)
         close (stderr_pipe[1]);
 
+      /* The command must not outlive the process that started it; this is
+       * the library, so no signal handler is involved. */
+      prctl (PR_SET_PDEATHSIG, SIGKILL);
+      if (getppid () != parent_pid)
+        _exit (1);
+
       execvp ("docker", argv);
-      _exit (127);
+      {
+        int saved = errno;
+
+        if (write (exec_pipe[1], &saved, sizeof (saved)) < 0)
+          _exit (127);
+
+        _exit (127);
+      }
     }
 
   close (stderr_pipe[1]);
   stderr_pipe[1] = -1;
+  close (exec_pipe[1]);
+  exec_pipe[1] = -1;
   signal_child = child;
 
-  rc = receive_layers (listen_fd, stderr_pipe[0], broker_log, sizeof (broker_log),
+  {
+    ssize_t got = read (exec_pipe[0], &exec_errno, sizeof (exec_errno));
+
+    (void) got;
+  }
+  close (exec_pipe[0]);
+  exec_pipe[0] = -1;
+
+  rc = receive_layers (listen_fd, stderr_pipe[0], &socket_dir, &socket_path,
+                       broker_log, sizeof (broker_log),
                        &log_used, layer_fds, max_layers, n_layers, error);
 
   /* Whatever the broker said is the explanation of a failure. */
@@ -1331,8 +1407,11 @@ bwrap_docker_resolve_layers (const char *reference,
         close (layer_fds[i]);
       *n_layers = 0;
 
-      if (WIFEXITED (status) && WEXITSTATUS (status) == 127)
-        set_error (error, "the docker command was not found in PATH");
+      if (exec_errno != 0)
+        set_error (error, "docker could not be started: %s", strerror (exec_errno));
+      else if (WIFEXITED (status) && WEXITSTATUS (status) == 127)
+        set_error (error, "docker exited with status 127: %s",
+                   log_used > 0 ? broker_log : "no output");
       else
         set_error (error, "the layer broker failed: %s",
                    log_used > 0 ? broker_log : "no output");
@@ -1340,6 +1419,11 @@ bwrap_docker_resolve_layers (const char *reference,
     }
 
 out:
+  if (exec_pipe[0] >= 0)
+    close (exec_pipe[0]);
+  if (exec_pipe[1] >= 0)
+    close (exec_pipe[1]);
+
   if (child > 0)
     {
       kill (child, SIGKILL);

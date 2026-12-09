@@ -22,6 +22,12 @@
  *
  * The caller owns the descriptors and must keep them open until the sandbox
  * has been started. */
+/* Lets a program that owns its process take the broker socket directory and
+ * the docker command down when it is interrupted. A library must not change
+ * the signal dispositions of the process it runs in, so nothing calls this
+ * except the command line tool. */
+void bwrap_docker_install_interrupt_cleanup (void);
+
 int bwrap_docker_resolve_layers (const char *reference,
                                  int        *layer_fds,
                                  size_t      max_layers,
