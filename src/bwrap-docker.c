@@ -28,6 +28,12 @@
 #include <string.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
+#include <sys/vfs.h>
+
+/* The magic of a tmpfs mount, which <sys/vfs.h> does not always define. */
+#ifndef TMPFS_MAGIC
+#define TMPFS_MAGIC 0x01021994
+#endif
 #include <sys/un.h>
 #include <sys/wait.h>
 #include <unistd.h>
@@ -451,12 +457,19 @@ make_socket_dir (char **error)
     {
       char *template;
       struct stat info;
+      struct statfs fs_info;
 
       if (candidates[i] == NULL || candidates[i][0] != '/')
         continue;
       if (stat (candidates[i], &info) != 0 || !S_ISDIR (info.st_mode))
         continue;
-      if (access (candidates[i], W_OK) != 0)
+      if (access (candidates[i], W_OK | X_OK) != 0)
+        continue;
+      /* A tmpfs only: the socket must not outlive a crash, and flock on a
+       * network file system is emulated with locks that need a descriptor
+       * opened for writing. */
+      if (statfs (candidates[i], &fs_info) != 0 ||
+          (unsigned long) fs_info.f_type != (unsigned long) TMPFS_MAGIC)
         continue;
 
       /* A hidden name: the directory is renamed to its visible name only
@@ -468,9 +481,10 @@ make_socket_dir (char **error)
       free (template);
     }
 
-  set_error (error, "no directory to put the broker socket in: tried "
-             "$XDG_RUNTIME_DIR and /run/user/%u; a persistent file system is "
-             "not used on purpose, because the socket would outlive a crash",
+  set_error (error, "no directory on a tmpfs to put the broker socket in: tried "
+             "$XDG_RUNTIME_DIR (%s) and /run/user/%u; a persistent file system "
+             "is not used on purpose, because the socket would outlive a crash",
+             getenv ("XDG_RUNTIME_DIR") != NULL ? getenv ("XDG_RUNTIME_DIR") : "unset",
              (unsigned) getuid ());
   return NULL;
 }
@@ -509,7 +523,13 @@ remove_stale_socket_dirs (void)
           cleanup_free char *socket_path = NULL;
           int dir_fd;
 
-          if (strncmp (entry->d_name, "bwrap-docker-", 13) != 0)
+          static const char hidden_prefix[] = ".bwrap-docker-tmp-";
+          static const char visible_prefix[] = "bwrap-docker-";
+          bool hidden = strncmp (entry->d_name, hidden_prefix,
+                                 sizeof (hidden_prefix) - 1) == 0;
+
+          if (strncmp (entry->d_name, visible_prefix,
+                       sizeof (visible_prefix) - 1) != 0 && !hidden)
             continue;
 
           path = xasprintf ("%s/%s", bases[i], entry->d_name);
@@ -523,6 +543,21 @@ remove_stale_socket_dirs (void)
               /* somebody holds it: the run is alive */
               close (dir_fd);
               continue;
+            }
+
+          if (hidden)
+            {
+              /* A hidden directory belongs to a run that has not renamed it
+               * yet; only one that is older than a few seconds was left
+               * behind by a crash. */
+              struct stat dir_info;
+
+              if (fstat (dir_fd, &dir_info) != 0 ||
+                  time (NULL) - dir_info.st_mtime < 10)
+                {
+                  close (dir_fd);
+                  continue;
+                }
             }
 
           socket_path = xasprintf ("%s/broker.sock", path);
@@ -781,8 +816,10 @@ static void
 note_socket_dir (const char *dir,
                  const char *path)
 {
-  snprintf (signal_socket_dir, sizeof (signal_socket_dir), "%s", dir);
-  snprintf (signal_socket_path, sizeof (signal_socket_path), "%s", path);
+  snprintf (signal_socket_dir, sizeof (signal_socket_dir), "%s",
+            dir != NULL ? dir : "");
+  snprintf (signal_socket_path, sizeof (signal_socket_path), "%s",
+            path != NULL ? path : "");
 }
 
 static void
@@ -1254,6 +1291,8 @@ bwrap_docker_resolve_layers (const char *reference,
   int listen_fd = -1;
   pid_t child = -1;
   pid_t parent_pid = getpid ();
+  int attempt;
+  struct stat info;
   int status = 0;
   int stderr_pipe[2] = {-1, -1};
   int exec_pipe[2] = {-1, -1};
@@ -1309,47 +1348,84 @@ bwrap_docker_resolve_layers (const char *reference,
 
   remove_stale_socket_dirs ();
 
-  socket_dir = make_socket_dir (error);
-  if (socket_dir == NULL)
-    return -1;
-
   /* Locked while it still carries its hidden name, then renamed: a sweep
-   * never sees a directory of a live run that it could lock. */
-  lock_fd = open (socket_dir, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
-  if (lock_fd < 0 || flock (lock_fd, LOCK_EX | LOCK_NB) != 0)
+   * never sees a directory of a live run that it could lock. The rename
+   * must not replace a directory that is already there - it could be the
+   * directory of another run in the moment between its own rename and its
+   * bind - so a collision starts over with a new hidden name. */
+  for (attempt = 0; attempt < 5; attempt++)
     {
-      set_error (error, "locking the broker socket directory failed: %s",
-                 strerror (errno));
-      if (lock_fd >= 0)
-        close (lock_fd);
+      const char *slash;
+      cleanup_free char *visible = NULL;
+      int renamed;
+
+      socket_dir = make_socket_dir (error);
+      if (socket_dir == NULL)
+        return -1;
+
+      note_socket_dir (socket_dir, NULL);
+
+      lock_fd = open (socket_dir, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+      if (lock_fd < 0 || flock (lock_fd, LOCK_EX | LOCK_NB) != 0)
+        {
+          set_error (error, "locking the broker socket directory failed: %s",
+                     strerror (errno));
+          if (lock_fd >= 0)
+            close (lock_fd);
+          lock_fd = -1;
+          goto out;
+        }
+
+      slash = strrchr (socket_dir, '/');
+      if (slash == NULL)
+        {
+          set_error (error, "the broker socket directory has no parent");
+          goto out;
+        }
+
+      visible = xasprintf ("%.*s/bwrap-docker-%s", (int) (slash - socket_dir),
+                           socket_dir, slash + 1 + strlen (".bwrap-docker-tmp-"));
+
+      renamed = renameat2 (AT_FDCWD, socket_dir, AT_FDCWD, visible,
+                           RENAME_NOREPLACE) == 0;
+
+      if (!renamed && (errno == ENOSYS || errno == EINVAL))
+        {
+          /* No renameat2 on this kernel: refuse to replace anything. */
+          if (lstat (visible, &info) != 0 && errno == ENOENT)
+            renamed = rename (socket_dir, visible) == 0;
+        }
+
+      if (renamed)
+        {
+          free (socket_dir);
+          socket_dir = visible;
+          visible = NULL;
+          break;
+        }
+
+      if (errno != EEXIST)
+        {
+          set_error (error, "renaming the broker socket directory failed: %s",
+                     strerror (errno));
+          goto out;
+        }
+
+      /* the visible name is taken: drop this attempt and try another */
+      rmdir (socket_dir);
+      free (socket_dir);
+      socket_dir = NULL;
+      close (lock_fd);
       lock_fd = -1;
-      goto out;
+      note_socket_dir (NULL, NULL);
     }
 
-  {
-    const char *slash = strrchr (socket_dir, '/');
-    cleanup_free char *visible = NULL;
-
-    if (slash == NULL)
-      {
-        set_error (error, "the broker socket directory has no parent");
-        goto out;
-      }
-
-    visible = xasprintf ("%.*s/bwrap-docker-%s", (int) (slash - socket_dir),
-                         socket_dir, slash + 1 + strlen (".bwrap-docker-tmp-"));
-
-    if (rename (socket_dir, visible) != 0)
-      {
-        set_error (error, "renaming the broker socket directory failed: %s",
-                   strerror (errno));
-        goto out;
-      }
-
-    free (socket_dir);
-    socket_dir = visible;
-    visible = NULL;
-  }
+  if (socket_dir == NULL)
+    {
+      set_error (error, "five attempts to name the broker socket directory collided "
+                 "with existing directories");
+      return -1;
+    }
 
   socket_path = strconcat (socket_dir, "/broker.sock");
   note_socket_dir (socket_dir, socket_path);
