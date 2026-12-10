@@ -1,12 +1,9 @@
 # Bubblewrap
 
-Many container runtime tools like `systemd-nspawn`, `docker`,
-etc. focus on providing infrastructure for system administrators and
-orchestration tools (e.g. Kubernetes) to run containers.
-
-These tools are not suitable to give to unprivileged users, because it
-is trivial to turn such access into a fully privileged root shell
-on the host.
+Bubblewrap lets you run a command in a custom Linux sandbox without root.
+Choose what the command can see and access, and describe the same setup
+on the command line, in YAML, or from Python. Use a local Docker image as
+the sandbox's filesystem directly, without exporting or converting it.
 
 
 ## User namespaces
@@ -86,7 +83,25 @@ install with `cmake --install` puts the package into Python's site
 directory and those programs into `libexec/bwrap`.
 
 
-## Running from a YAML configuration
+## Usage
+
+### Running from the command line
+
+Bubblewrap starts with an empty filesystem. Use options to add mounts and
+configure the sandbox, then put the command after `--`:
+
+```sh
+bwrap \
+    --ro-bind /usr /usr \
+    --ro-bind-try /bin /bin \
+    --ro-bind-try /lib /lib \
+    --ro-bind-try /lib64 /lib64 \
+    -- /bin/sh -c 'echo hello from bwrap'
+```
+
+See the [shell demo](./demos/bubblewrap-shell.sh) for a more complete setup.
+
+### Running from a YAML configuration
 
 Pass a single `.yml` or `.yaml` file instead of command-line options:
 
@@ -107,6 +122,36 @@ arguments. `help`, `version` and `args` are CLI controls, not YAML operations.
 Options that take a file descriptor refer to an open descriptor in the calling
 process. CLI options are not merged with the file. To execute a program named
 `program.yml`, use `bwrap -- ./program.yml`.
+
+### Booting from a Docker image
+
+A sandbox can use the layers of a locally pulled Docker image as its root
+file system, exactly as they are stored - nothing is extracted, converted or
+copied:
+
+```
+docker pull ubuntu:24.04
+bwrap --docker-image ubuntu:24.04 -- /bin/sh -c 'cat /etc/os-release'
+```
+
+The image has to be present locally; if it is not, bwrap says so instead of
+trying to fetch it. The layers are read through the Docker daemon, which the
+user running bwrap must already be able to use (the `docker` group), so
+bwrap itself stays unprivileged.
+
+By default the writable layer lives on a tmpfs and disappears with the
+sandbox. `--docker-writable DIR` keeps it in a directory of the host instead:
+
+```
+bwrap --docker-image ubuntu:24.04 --docker-writable /var/tmp/mybox -- /bin/sh
+```
+
+Everything else works as usual: binds, `--tmpfs`, `--proc`, `--dev` and the
+rest are applied on top of the image. Inside an unprivileged sandbox the
+files of the image belong to root and appear as the overflow user, so
+setuid binaries of the image do not work.
+
+### Using the Python bindings
 
 In Python, pass the decoded mapping directly, without an intermediate file:
 
@@ -135,66 +180,6 @@ operations, add its own operations and command, and pass the result to
 `spawn_config()`. Syntax validation does not authorize any operation;
 checks that require sandbox state or external resources belong to the
 application stage.
-
-
-## Booting from a Docker image
-
-A sandbox can use the layers of a locally pulled Docker image as its root
-file system, exactly as they are stored - nothing is extracted, converted or
-copied:
-
-```
-docker pull ubuntu:24.04
-bwrap --docker-image ubuntu:24.04 -- /bin/sh -c 'cat /etc/os-release'
-```
-
-The image has to be present locally; if it is not, bwrap says so instead of
-trying to fetch it. The layers are read through the Docker daemon, which the
-user running bwrap must already be able to use (the `docker` group), so
-bwrap itself stays unprivileged.
-
-By default the writable layer lives on a tmpfs and disappears with the
-sandbox. `--docker-writable DIR` keeps it in a directory of the host instead:
-
-```
-bwrap --docker-image ubuntu:24.04 --docker-writable /var/tmp/mybox -- /bin/sh
-```
-
-Everything else works as usual: binds, `--tmpfs`, `--proc`, `--dev` and the
-rest are applied on top of the image. Inside an unprivileged sandbox the
-files of the image belong to root and appear as the overflow user, so
-setuid binaries of the image do not work.
-
-
-## Usage
-
-bubblewrap works by creating a new, completely empty, mount
-namespace where the root is on a tmpfs that is invisible from the
-host, and will be automatically cleaned up when the last process
-exits. You can then use commandline options to construct the root
-filesystem and process environment and command to run in the
-namespace.
-
-There's a larger [demo script](./demos/bubblewrap-shell.sh) in the
-source code, but here's a trimmed down version which runs
-a new shell reusing the host's `/usr`.
-
-```
-bwrap \
-    --ro-bind /usr /usr \
-    --symlink usr/lib64 /lib64 \
-    --proc /proc \
-    --dev /dev \
-    --unshare-pid \
-    --new-session \
-    bash
-```
-
-This is an incomplete example, but useful for purposes of
-illustration.  More often, rather than creating a container using the
-host's filesystem tree, you want to target a chroot.  There, rather
-than creating the symlink `lib64 -> usr/lib64` in the tmpfs, you might
-have already created it in the target rootfs.
 
 
 ## Sandboxing
