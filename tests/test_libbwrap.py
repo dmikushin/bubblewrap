@@ -11,7 +11,10 @@ handlers running in the supervisor process."""
 
 import atexit
 import gc
+import json
 import os
+from pathlib import Path
+import runpy
 import shutil
 import subprocess
 import sys
@@ -388,6 +391,27 @@ class BackgroundSandboxTest(unittest.TestCase):
 
 
 class ConfigSandboxTest(unittest.TestCase):
+    def test_catalog_drives_option_arity_and_scope(self):
+        root = Path(__file__).resolve().parents[1]
+        renderer = runpy.run_path(str(root / "ci/render-config-reference.py"))
+        _, options = renderer["catalog_entries"](root / "src/bwrap-config.def")
+        help_text = subprocess.check_output([os.environ["BWRAP"], "--help"],
+                                            text=True, timeout=10)
+        for flag, (arguments, scope, _) in options.items():
+            with self.subTest(flag=flag):
+                self.assertIn(flag, help_text.split())
+                if scope in {"CONTROL", "SOURCE"}:
+                    with self.assertRaisesRegex(ValueError, "does not support|Unknown option"):
+                        bwrap.parse_config({"options": [{flag[2:]: []}]})
+                elif arguments:
+                    with self.assertRaisesRegex(ValueError, "takes .*argument"):
+                        bwrap.parse_config({"options": [{flag[2:]: []}]})
+                else:
+                    spec = {"options": [{flag[2:]: []}]}
+                    self.assertEqual(bwrap.parse_config(spec), spec)
+                    with self.assertRaisesRegex(ValueError, "extra argument"):
+                        bwrap.parse_config({"options": [{flag[2:]: ["extra"]}]})
+
     def test_parse_config_returns_independent_ordered_operations(self):
         first = ["NAME", "first"]
         second = ["NAME", "second"]
@@ -445,14 +469,14 @@ class ConfigSandboxTest(unittest.TestCase):
                     stream.write(f"  - ro-bind-try: [{path}, {path}]\n")
                     argv += ["--ro-bind-try", path, path]
                 stream.write('  - setenv: [VALUE, first]\n  - setenv: [VALUE, second]\n'
-                             'command: [/bin/sh, -c, \'printf "%s\\n" "$VALUE" "$1"\', sh, \'with a space\']\n')
+                             'command: [/bin/sh, -c, \'printf "%s\\n" "$VALUE" "$1" "$$"\', sh, \'with a space\']\n')
             argv += ["--setenv", "VALUE", "first", "--setenv", "VALUE", "second",
-                     "--", "/bin/sh", "-c", 'printf "%s\\n" "$VALUE" "$1"',
+                     "--", "/bin/sh", "-c", 'printf "%s\\n" "$VALUE" "$1" "$$"',
                      "sh", "with a space"]
             for args in ([config], argv, ["--from", "host", *argv]):
                 result = subprocess.run([executable, *args], capture_output=True,
                                         text=True, check=True, timeout=10)
-                self.assertEqual(result.stdout, "second\nwith a space\n")
+                self.assertEqual(result.stdout, "second\nwith a space\n2\n")
 
             options = [{"ro-bind-try": [path, path]} for path in bindings]
             options += [{"setenv": ["VALUE", "first"]},
@@ -463,7 +487,33 @@ class ConfigSandboxTest(unittest.TestCase):
                  "sandbox = bwrap.spawn_config(bwrap.parse_config(spec)); "
                  "sys.exit(sandbox.wait())"],
                 capture_output=True, text=True, check=True, timeout=10)
-            self.assertEqual(result.stdout, "second\nwith a space\n")
+            self.assertEqual(result.stdout, "second\nwith a space\n2\n")
+
+    def test_source_selector_does_not_interrupt_mount_modifiers(self):
+        options = [{"ro-bind-try": [path, path]}
+                   for path in ("/usr", "/bin", "/lib", "/lib64")]
+        options += [{"setenv": ["VALUE", "0071"]}, {"perms": ["0700"]},
+                    {"dir": ["/sample"]}]
+        command = ["/bin/sh", "-c", 'printf "%s\\n" "$VALUE"; stat -c %a /sample']
+        spec = {"from": "host", "options": options, "command": command}
+        self.assertEqual(bwrap.parse_config(spec), spec)
+        cli = [arg for record in options[:-1] for name, args in record.items()
+               for arg in [f"--{name}", *args]]
+        cli += ["--from", "host", "--dir", "/sample", "--", *command]
+        with tempfile.TemporaryDirectory(dir="/var/tmp") as work:
+            path = Path(work) / "sandbox.yml"
+            path.write_text(json.dumps(spec), encoding="utf-8")
+            executable = os.environ["BWRAP"]
+            invocations = ([executable, *cli], [executable, str(path)],
+                           [sys.executable, "-c", "import bwrap, sys; "
+                            f"sandbox = bwrap.spawn_config({spec!r}); "
+                            "sys.exit(sandbox.wait())"])
+            for argv in invocations:
+                with self.subTest(frontend=argv[:2]):
+                    result = subprocess.run(argv, text=True, capture_output=True,
+                                            timeout=10)
+                    self.assertEqual(result.returncode, 0, result.stderr)
+                    self.assertEqual(result.stdout, "0071\n700\n")
 
     def test_parse_config_preserves_explicit_source_without_resolving_it(self):
         self.assertEqual(bwrap.parse_config({"from": "host"}),
@@ -491,6 +541,26 @@ class ConfigSandboxTest(unittest.TestCase):
                     cli = [arg for key, value in source.items()
                            for arg in (f"--{key}", value)]
                     for args in ([config], [*cli, "--", "/bin/true"]):
+                        result = subprocess.run([os.environ["BWRAP"], *args],
+                                                capture_output=True, text=True, timeout=10)
+                        self.assertNotEqual(result.returncode, 0)
+                        self.assertIn(diagnostic, result.stderr)
+
+    def test_dangling_modifiers_are_rejected_by_all_frontends(self):
+        cases = [("perms", "0700", "--perms must be followed"),
+                 ("size", "4096", "--size must be followed")]
+        command = ["/bin/true"]
+        with tempfile.TemporaryDirectory(dir="/var/tmp") as work:
+            config = os.path.join(work, "sandbox.yml")
+            for option, value, diagnostic in cases:
+                with self.subTest(option=option):
+                    with self.assertRaisesRegex(ValueError, diagnostic):
+                        bwrap.spawn_config({"options": [{option: [value]}],
+                                            "command": command})
+                    with open(config, "w") as stream:
+                        stream.write(f"options: [{{{option}: ['{value}']}}]\n"
+                                     "command: [/bin/true]\n")
+                    for args in ([config], [f"--{option}", value, "--", *command]):
                         result = subprocess.run([os.environ["BWRAP"], *args],
                                                 capture_output=True, text=True, timeout=10)
                         self.assertNotEqual(result.returncode, 0)

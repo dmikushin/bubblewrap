@@ -85,6 +85,9 @@ directory and those programs into `libexec/bwrap`.
 
 ## Usage
 
+The [configuration reference](docs/configuration.md) lists all fields,
+operations, defaults, and requirements for CLI, YAML, and Python.
+
 ### Running from the command line
 
 Bubblewrap starts with an empty filesystem. Use options to add mounts and
@@ -109,23 +112,9 @@ Pass a single `.yml` or `.yaml` file instead of command-line options:
 bwrap examples/config.yml
 ```
 
-The file contains one mapping with a required `command` and an optional
-`options` list. The optional top-level `from` key selects the filesystem source.
-`from: host` is equivalent to omitting it: Bubblewrap starts with an empty root
-and mounts only the paths you specify. On the command line, this is `--from host`.
-
-Each option is a one-entry mapping: use the long option name
-without `--` as the key, and its arguments as a list (`[]` for a flag).
-Operations are applied in list order, including repeated options. `command`
-is a nonempty argument vector, not a shell expression. Paths resolve relative
-to the current working directory, just as on the command line.
-
 For instance, `- setenv: [GREETING, 'hello from bwrap']` is equivalent to
-`--setenv GREETING 'hello from bwrap'`. An operation must supply all its own
-arguments. `help`, `version` and `args` are CLI controls, not YAML operations.
-Options that take a file descriptor refer to an open descriptor in the calling
-process. CLI options are not merged with the file. To execute a program named
-`program.yml`, use `bwrap -- ./program.yml`.
+`--setenv GREETING 'hello from bwrap'`. See the [mapping fields](docs/configuration.md#mapping-fields)
+for the file format.
 
 ### Booting from a Docker image
 
@@ -138,14 +127,8 @@ docker pull ubuntu:24.04
 bwrap --from docker://ubuntu:24.04 -- /bin/sh -c 'cat /etc/os-release'
 ```
 
-The image has to be present locally; if it is not, bwrap says so instead of
-trying to fetch it. The layers are read through the Docker daemon, which the
-user running bwrap must already be able to use (the `docker` group), so
-bwrap itself stays unprivileged.
-
-By default the writable layer lives on a tmpfs and disappears with the
-sandbox. `--writable DIR` keeps it in an absolute directory on the host so
-another sandbox can reuse it. This option requires an image source.
+See [source selectors](docs/configuration.md#source-selectors) for the Docker
+requirements and writable layer settings. To keep changes for the next run:
 
 ```sh
 bwrap --from docker://ubuntu:24.04 --writable /var/tmp/mybox -- /bin/sh
@@ -179,25 +162,8 @@ sandbox = bwrap.spawn_config({
 status = sandbox.wait()
 ```
 
-Pass argument values as strings in a decoded mapping. In a YAML file shared
-with a Python caller, quote values that a YAML decoder might turn into numbers,
-booleans or nulls. The CLI uses libyaml to decode the file; the Python API does
-not require a YAML library. `spawn_config()` uses the same sandbox options
-as YAML, including the top-level `from` and `writable` keys.
-`from: docker://REF` requires Docker support. Python also creates a PID
-namespace and ties the sandbox to its supervisor so the returned `Sandbox`
-can manage its lifetime.
-
-Launchers can call `bwrap.parse_config(mapping)` before deciding what to
-run. It returns a new mapping with ordered `options` and preserves any
-explicit `from`, `writable`, and `command` keys. It checks syntax and
-argument counts without applying options,
-accessing paths or file descriptors, contacting Docker, or starting a
-sandbox. A launcher can leave `command` out, authorize the returned
-operations, add its own operations and command, and pass the result to
-`spawn_config()`. Syntax validation does not authorize any operation;
-checks that require sandbox state or external resources belong to the
-application stage.
+Launchers can validate a mapping without starting it with
+[`bwrap.parse_config(mapping)`](docs/configuration.md#processing-defaults-and-resource-requirements).
 
 
 ## Sandboxing

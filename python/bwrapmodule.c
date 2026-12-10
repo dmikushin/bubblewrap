@@ -1809,20 +1809,6 @@ spawn_prepared (PyObject *options_obj)
   SandboxObject *sandbox;
   int rc;
 
-  /* Whatever options the caller built, the sandbox gets its own pid
-   * namespace and dies with its supervisor: terminate() and kill() signal
-   * the supervisor only, and without these two the processes inside would
-   * stay behind. Neither needs privileges, and a caller who needs a
-   * different shape builds the sandbox with the C API. */
-  if (bwrap_options_unshare (opts->opts, BWRAP_UNSHARE_PID, &error) != 0 ||
-      bwrap_options_die_with_parent (opts->opts, &error) != 0)
-    {
-      PyObject *exception = raise_lib_error (error, "the sandbox could not be built");
-
-      Py_DECREF (options_obj);
-      return exception;
-    }
-
   liveness_fd = module_liveness_fd ();
   if (liveness_fd < 0)
     {
@@ -1912,8 +1898,8 @@ spawn_with_command (PyObject *command,
       return NULL;
     }
 
-  rc = bwrap_options_set_command (((OptionsObject *) options_obj)->opts,
-                                  argc, argv, &error);
+  rc = bwrap_options_finish_config (((OptionsObject *) options_obj)->opts,
+                                    argc, argv, &error);
   PyMem_Free (argv);
   Py_DECREF (keep);
 
@@ -2030,6 +2016,9 @@ decode_config (PyObject *mapping, bool require_command)
     {
       PyObject *pair = PyList_GET_ITEM (items, i);
       PyObject *key;
+      PyObject **field = NULL;
+      const char *name;
+      Py_ssize_t length;
 
       if (!PyTuple_Check (pair) || PyTuple_GET_SIZE (pair) != 2 ||
           !PyUnicode_Check (key = PyTuple_GET_ITEM (pair, 0)))
@@ -2038,19 +2027,25 @@ decode_config (PyObject *mapping, bool require_command)
           goto out;
         }
 
-      if (PyUnicode_CompareWithASCIIString (key, "options") == 0 && options == NULL)
-        options = PyTuple_GET_ITEM (pair, 1);
-      else if (PyUnicode_CompareWithASCIIString (key, "command") == 0 && command == NULL)
-        command = PyTuple_GET_ITEM (pair, 1);
-      else if (PyUnicode_CompareWithASCIIString (key, "from") == 0 && from == NULL)
-        from = PyTuple_GET_ITEM (pair, 1);
-      else if (PyUnicode_CompareWithASCIIString (key, "writable") == 0 && writable == NULL)
-        writable = PyTuple_GET_ITEM (pair, 1);
-      else
+      name = PyUnicode_AsUTF8AndSize (key, &length);
+      if (name == NULL)
+        goto out;
+      if (memchr (name, '\0', (size_t) length) == NULL)
+        switch (bwrap_config_field_id (name))
+          {
+          case BWRAP_CONFIG_FIELD_OPTIONS: field = &options; break;
+          case BWRAP_CONFIG_FIELD_COMMAND: field = &command; break;
+          case BWRAP_CONFIG_FIELD_FROM: field = &from; break;
+          case BWRAP_CONFIG_FIELD_WRITABLE: field = &writable; break;
+          case BWRAP_CONFIG_FIELD_UNKNOWN: break;
+          }
+
+      if (field == NULL || *field != NULL)
         {
           PyErr_Format (PyExc_ValueError, "unknown or duplicate configuration key %R", key);
           goto out;
         }
+      *field = PyTuple_GET_ITEM (pair, 1);
     }
 
   if (command == NULL && require_command)
@@ -3723,11 +3718,12 @@ static PyMethodDef module_methods[] = {
     "it for as long as the sandbox should run." },
   { "parse_config", module_parse_config, METH_O,
     "parse_config(mapping, /)\n--\n\nReturn independent ordered options and the command, if supplied.\n"
-    "Validate syntax without applying options or accessing sandbox resources." },
+    "Validate syntax without applying options or accessing sandbox resources.\n"
+    "See docs/configuration.md for the configuration reference." },
   { "spawn_config", module_spawn_config, METH_O,
     "spawn_config(mapping, /)\n--\n\nStart a sandbox from a decoded bwrap configuration.\n"
-    "The mapping has a command vector and optional ordered option mappings.\n"
-    "Return a Sandbox without waiting for the command to exit." },
+    "Return a Sandbox without waiting for the command to exit.\n"
+    "See docs/configuration.md for the configuration reference." },
   { "run_script", (PyCFunction) (void (*) (void)) module_run_script, METH_VARARGS | METH_KEYWORDS,
     "run_script(script, options=None)\n--\n\nStart a background sandbox that runs the script\n"
     "text through /bin/sh -c and return a Sandbox immediately. The sandbox is taken\n"

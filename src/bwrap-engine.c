@@ -301,6 +301,32 @@ propagate_exit_status (int status)
   return 255;
 }
 
+/* A child in a nested PID namespace can be reparented to the outer
+ * namespace's init, bypassing our subreaper. Keep each parent in the
+ * fork chain alive to relay the status back to the supervisor. */
+static void
+fork_pidns_child (void)
+{
+  int dont_close[] = { -1 };
+  int status;
+  pid_t child = fork ();
+
+  if (child < 0)
+    die_with_error ("Can't fork for --pidns");
+
+  if (child == 0)
+    {
+      handle_die_with_parent ();
+      return;
+    }
+
+  fdwalk (proc_fd, close_extra_fds, dont_close);
+  if (TEMP_FAILURE_RETRY (waitpid (child, &status, 0)) < 0)
+    die_with_error ("Can't wait for --pidns child");
+
+  _exit (propagate_exit_status (status));
+}
+
 static void
 dump_info (int fd, const char *output, bool exit_on_error)
 {
@@ -341,7 +367,7 @@ report_child_exit_status (int exitc, int setup_finished_fd)
  * pid 1 via a signalfd for SIGCHLD, and exit with an error in this case.
  * This is to catch e.g. problems during setup. */
 static int
-monitor_child (int event_fd, pid_t child_pid, int setup_finished_fd)
+monitor_child (int event_fd, pid_t wait_pid, int setup_finished_fd)
 {
   int res;
   uint64_t val;
@@ -431,7 +457,7 @@ monitor_child (int event_fd, pid_t child_pid, int setup_finished_fd)
        * independent of the order of the two events. */
       if (liveness_index != -1 && fds[liveness_index].revents != 0)
         {
-          kill (child_pid, SIGKILL);
+          kill (wait_pid, SIGKILL);
           return 128 + SIGKILL;
         }
 
@@ -448,7 +474,7 @@ monitor_child (int event_fd, pid_t child_pid, int setup_finished_fd)
         {
           /* We may be getting sigchild from other children too. For instance if
              someone created a child process, and then exec:ed bubblewrap. Ignore them */
-          if (died_pid == child_pid)
+          if (died_pid == wait_pid)
             {
               exitc = propagate_exit_status (died_status);
               report_child_exit_status (exitc, setup_finished_fd);
@@ -1910,11 +1936,7 @@ bwrap_engine_run (bwrap_options *options)
 
   /* Sometimes we have uninteresting intermediate pids during the setup, set up code to pass the real pid down */
   if (opts->opt_pidns_fd != -1)
-    {
-      /* Mark us as a subreaper, this way we can get exit status from grandchildren */
-      prctl (PR_SET_CHILD_SUBREAPER, 1, 0, 0, 0);
-      create_pid_socketpair (intermediate_pids_sockets);
-    }
+    create_pid_socketpair (intermediate_pids_sockets);
 
   supervisor_pid = getpid ();
 
@@ -1941,6 +1963,7 @@ bwrap_engine_run (bwrap_options *options)
   if (pid != 0)
     {
       /* Parent, outside sandbox, privileged (initially) */
+      pid_t wait_pid = pid;
 
       if (intermediate_pids_sockets[0] != -1)
         {
@@ -2012,7 +2035,7 @@ bwrap_engine_run (bwrap_options *options)
       /* Ignore res, if e.g. the child died and closed child_wait_fd we don't want to error out here */
       close (child_wait_fd);
 
-      return monitor_child (event_fd, pid, setup_finished_pipe[0]);
+      return monitor_child (event_fd, wait_pid, setup_finished_pipe[0]);
     }
 
   /* We are the sandbox: our parent must still be the supervisor that
@@ -2036,22 +2059,20 @@ bwrap_engine_run (bwrap_options *options)
       opts->liveness_fd = -1;
     }
 
-  if (opts->opt_pidns_fd > 0)
+  if (opts->opt_pidns_fd != -1)
     {
       if (setns (opts->opt_pidns_fd, CLONE_NEWPID) != 0)
         die_with_error ("Setting pidns failed");
 
-      /* fork to get the passed in pid ns */
-      fork_intermediate_child ();
+      /* setns() and unshare() change the namespace of future children. */
+      fork_pidns_child ();
 
-      /* We might both have specified an --pidns *and* --unshare-pid, so set up a new child pid namespace under the specified one */
       if (opts->opt_unshare_pid)
         {
           if (unshare (CLONE_NEWPID))
             die_with_error ("unshare pid ns");
 
-          /* fork to get the new pid ns */
-          fork_intermediate_child ();
+          fork_pidns_child ();
         }
 
       /* We're back, either in a child or grandchild, so message the actual pid to the monitor */

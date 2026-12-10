@@ -79,6 +79,72 @@ set_error (char       **error,
   return -1;
 }
 
+typedef enum
+{
+  CONFIG_OPERATION,
+  CONFIG_MODIFIER,
+  CONFIG_CONTROL,
+  CONFIG_SOURCE,
+} ConfigOptionScope;
+
+typedef enum
+{
+  OPTION_UNKNOWN = 0,
+#define BWRAP_OPTION(id, name, arity, arguments, scope, description) OPTION_##id,
+#define BWRAP_FIELD(id, name, type, description)
+#include "bwrap-config.def"
+#undef BWRAP_FIELD
+#undef BWRAP_OPTION
+} ConfigOptionId;
+
+typedef struct
+{
+  ConfigOptionId id;
+  const char *name;
+  int arity;
+  const char *arguments;
+  ConfigOptionScope scope;
+  const char *description;
+} ConfigOption;
+
+static const ConfigOption config_options[] = {
+#define BWRAP_OPTION(id, name, arity, arguments, scope, description) \
+  { OPTION_##id, name, arity, arguments, CONFIG_##scope, description },
+#define BWRAP_FIELD(id, name, type, description)
+#include "bwrap-config.def"
+#undef BWRAP_FIELD
+#undef BWRAP_OPTION
+};
+
+static const ConfigOption *
+config_option_lookup (const char *name, size_t length)
+{
+  size_t i;
+
+  for (i = 0; i < sizeof (config_options) / sizeof (config_options[0]); i++)
+    if (strlen (config_options[i].name) == length &&
+        memcmp (config_options[i].name, name, length) == 0)
+      return &config_options[i];
+
+  return NULL;
+}
+
+BwrapConfigField
+bwrap_config_field_id (const char *name)
+{
+  if (name == NULL)
+    return BWRAP_CONFIG_FIELD_UNKNOWN;
+
+#define BWRAP_OPTION(id, name, arity, arguments, scope, description)
+#define BWRAP_FIELD(id, spelling, type, description) \
+  if (strcmp (name, spelling) == 0) return BWRAP_CONFIG_FIELD_##id;
+#include "bwrap-config.def"
+#undef BWRAP_FIELD
+#undef BWRAP_OPTION
+
+  return BWRAP_CONFIG_FIELD_UNKNOWN;
+}
+
 static const char docker_source_prefix[] = "docker://";
 
 void
@@ -134,25 +200,26 @@ bwrap_source_option (const char *option, const char *const *args,
   BwrapSourceOptions *source = user_data;
   const char *equals = strchr (option, '=');
   size_t len = equals ? (size_t) (equals - option) : strlen (option);
+  const ConfigOption *definition = config_option_lookup (option, len);
   const char *name;
   const char *value;
   const char **slot;
   char **owned;
 
-  if (len == sizeof ("--from") - 1 && memcmp (option, "--from", len) == 0)
+  if (definition == NULL || definition->scope != CONFIG_SOURCE)
+    return 1;
+
+  name = definition->name;
+  if (definition->id == OPTION_FROM)
     {
-      name = "--from";
       slot = &source->from;
       owned = &source->owned_from;
     }
-  else if (len == sizeof ("--writable") - 1 && memcmp (option, "--writable", len) == 0)
+  else
     {
-      name = "--writable";
       slot = &source->writable;
       owned = &source->owned_writable;
     }
-  else
-    return 1;
 
   value = equals ? equals + 1 : n_args > 0 ? args[0] : NULL;
   if (value == NULL || value[0] == '\0' || value[0] == '-')
@@ -320,69 +387,16 @@ bwrap_print_usage (FILE       *out,
   fprintf (out, "usage: %s [OPTIONS...] [--] COMMAND [ARGS...]\n\n",
            program_name ? program_name : "bwrap");
 
-  fprintf (out,
-           "    --help                       Print this help\n"
-           "    --version                    Print version\n"
-           "    --args FD                    Parse NUL-separated args from FD\n"
-           "    --unshare-all                Unshare every namespace we support by default\n"
-           "    --share-net                  Retain the network namespace (can only combine with --unshare-all)\n"
-           "    --unshare-user               Create new user namespace (may be automatically implied if not setuid)\n"
-           "    --unshare-user-try           Create new user namespace if possible else continue by skipping it\n"
-           "    --unshare-ipc                Unshare ipc namespace\n"
-           "    --unshare-pid                Unshare pid namespace\n"
-           "    --unshare-net                Unshare network namespace\n"
-           "    --unshare-uts                Unshare uts namespace\n"
-           "    --unshare-cgroup             Unshare cgroup namespace\n"
-           "    --unshare-cgroup-try         Unshare cgroup namespace if possible else continue by skipping it\n"
-           "    --userns FD                  Use this user namespace (cannot combine with --unshare-user)\n"
-           "    --userns2 FD                 After setup switch to this user namespace, only useful with --userns\n"
-           "    --disable-userns             Disable further use of user namespaces inside sandbox\n"
-           "    --assert-userns-disabled     Fail unless further use of user namespace inside sandbox is disabled\n"
-           "    --pidns FD                   Use this pid namespace (as parent namespace if using --unshare-pid)\n"
-           "    --uid UID                    Custom uid in the sandbox (requires --unshare-user or --userns)\n"
-           "    --gid GID                    Custom gid in the sandbox (requires --unshare-user or --userns)\n"
-           "    --hostname NAME              Custom hostname in the sandbox (requires --unshare-uts)\n"
-           "    --chdir DIR                  Change directory to DIR\n"
-           "    --clearenv                   Unset all environment variables\n"
-           "    --setenv VAR VALUE           Set an environment variable\n"
-           "    --unsetenv VAR               Unset an environment variable\n"
-           "    --lock-file DEST             Take a lock on DEST while sandbox is running\n"
-           "    --sync-fd FD                 Keep this fd open while sandbox is running\n"
-           "    --bind SRC DEST              Bind mount the host path SRC on DEST\n"
-           "    --bind-try SRC DEST          Equal to --bind but ignores non-existent SRC\n"
-           "    --dev-bind SRC DEST          Bind mount the host path SRC on DEST, allowing device access\n"
-           "    --dev-bind-try SRC DEST      Equal to --dev-bind but ignores non-existent SRC\n"
-           "    --ro-bind SRC DEST           Bind mount the host path SRC readonly on DEST\n"
-           "    --ro-bind-try SRC DEST       Equal to --ro-bind but ignores non-existent SRC\n"
-           "    --remount-ro DEST            Remount DEST as readonly; does not recursively remount\n"
-           "    --exec-label LABEL           Exec label for the sandbox\n"
-           "    --file-label LABEL           File label for temporary sandbox content\n"
-           "    --proc DEST                  Mount new procfs on DEST\n"
-           "    --dev DEST                   Mount new dev on DEST\n"
-           "    --tmpfs DEST                 Mount new tmpfs on DEST\n"
-           "    --mqueue DEST                Mount new mqueue on DEST\n"
-           "    --dir DEST                   Create dir at DEST\n"
-           "    --file FD DEST               Copy from FD to destination DEST\n"
-           "    --bind-data FD DEST          Copy from FD to file which is bind-mounted on DEST\n"
-           "    --ro-bind-data FD DEST       Copy from FD to file which is readonly bind-mounted on DEST\n"
-           "    --symlink SRC DEST           Create symlink at DEST with target SRC\n"
-           "    --seccomp FD                 Load and use seccomp rules from FD (not repeatable)\n"
-           "    --add-seccomp-fd FD          Load and use seccomp rules from FD (repeatable)\n"
-           "    --block-fd FD                Block on FD until some data to read is available\n"
-           "    --userns-block-fd FD         Block on FD until the user namespace is ready\n"
-           "    --info-fd FD                 Write information about the running container to FD\n"
-           "    --json-status-fd FD          Write container status to FD as multiple JSON documents\n"
-           "    --new-session                Create a new terminal session\n"
-           "    --die-with-parent            Kills with SIGKILL child process (COMMAND) when bwrap or bwrap's parent dies.\n"
-           "    --as-pid-1                   Do not install a reaper process with PID=1\n"
-           "    --cap-add CAP                Add cap CAP when running as privileged user\n"
-           "    --cap-drop CAP               Drop cap CAP when running as privileged user\n"
-           "    --perms OCTAL                Set permissions of next argument (--bind-data, --file, etc.)\n"
-           "    --size BYTES                 Set size of next argument (only for --tmpfs)\n"
-           "    --chmod OCTAL PATH           Change permissions of PATH (must already exist)\n"
-           "    --from host|docker://REF     Select the sandbox source (default: host)\n"
-           "    --writable DIR               Keep the writable image layer in DIR\n"
-          );
+  size_t i;
+
+  for (i = 0; i < sizeof (config_options) / sizeof (config_options[0]); i++)
+    {
+      const ConfigOption *option = &config_options[i];
+
+      fprintf (out, "    %s%s%s\n        %s\n",
+               option->name, option->arguments[0] ? " " : "", option->arguments,
+               option->description);
+    }
 }
 
 bool
@@ -1288,13 +1302,6 @@ parse_octal (const char    *str,
   return 0;
 }
 
-static int
-is_modifier_option (const char *option)
-{
-  return strcmp (option, "--perms") == 0
-         || strcmp (option, "--size") == 0;
-}
-
 static int parse_args_recurse (bwrap_options  *opts,
                                int            *argcp,
                                const char  ***argvp,
@@ -1383,555 +1390,303 @@ parse_args_recurse (bwrap_options  *opts,
       long the_id;
       unsigned long perms;
 
-      if (!apply && (strcmp (arg, "--args") == 0 ||
-                     strcmp (arg, "--help") == 0 ||
-                     strcmp (arg, "--version") == 0))
-        return set_error (error, "Configuration does not support %s", arg);
+      const ConfigOption *definition = config_option_lookup (arg, strlen (arg));
+      ConfigOptionId id = definition != NULL ? definition->id : OPTION_UNKNOWN;
+      int consumed = definition != NULL ? definition->arity : 0;
 
-      if (strcmp (arg, "--help") == 0)
+      if (strcmp (arg, "--") == 0)
         {
+          argv++;
+          argc--;
+          break;
+        }
+      if (*arg != '-')
+        break;
+
+      if (definition != NULL && definition->scope == CONFIG_CONTROL && single_option)
+        return set_error (error, "Configuration does not support %s", arg);
+      if (id == OPTION_ARGS && in_file)
+        return set_error (error, "--args not supported in arguments file");
+      if (definition != NULL && definition->scope != CONFIG_SOURCE && argc <= consumed)
+        {
+          if (consumed == 2)
+            return set_error (error, "%s takes two arguments", arg);
+          if (id == OPTION_CHDIR)
+            return set_error (error, "--chdir takes one argument");
+          return set_error (error, "%s takes an argument", arg);
+        }
+
+      switch (id)
+        {
+        case OPTION_HELP:
           opts->help_requested = TRUE;
           *argcp = 0;
           *argvp = argv;
           return 0;
-        }
-      else if (strcmp (arg, "--version") == 0)
-        {
+        case OPTION_VERSION:
           opts->version_requested = TRUE;
           *argcp = 0;
           *argvp = argv;
           return 0;
-        }
-      else if (strcmp (arg, "--args") == 0)
-        {
-          if (in_file)
-            return set_error (error, "--args not supported in arguments file");
-
-          if (argc < 2)
-            return set_error (error, "--args takes an argument");
-
+        case OPTION_ARGS:
           if (parse_fd (argv[1], &the_fd, error) != 0)
             return -1;
 
           if (apply && bwrap_options_parse_args_fd (opts, the_fd, error) != 0)
             return -1;
-
-          argv += 1;
-          argc -= 1;
-        }
-      else if (strcmp (arg, "--unshare-all") == 0)
-        {
+          break;
+        case OPTION_UNSHARE_ALL:
           if (apply && bwrap_options_unshare (opts, BWRAP_UNSHARE_ALL, error) != 0)
             return -1;
-        }
-      /* Begin here the older individual --unshare variants */
-      else if (strcmp (arg, "--unshare-user") == 0)
-        {
+          break;
+        case OPTION_UNSHARE_USER:
           if (apply && bwrap_options_unshare (opts, BWRAP_UNSHARE_USER, error) != 0)
             return -1;
-        }
-      else if (strcmp (arg, "--unshare-user-try") == 0)
-        {
+          break;
+        case OPTION_UNSHARE_USER_TRY:
           if (apply && bwrap_options_unshare (opts, BWRAP_UNSHARE_USER_TRY, error) != 0)
             return -1;
-        }
-      else if (strcmp (arg, "--unshare-ipc") == 0)
-        {
+          break;
+        case OPTION_UNSHARE_IPC:
           if (apply && bwrap_options_unshare (opts, BWRAP_UNSHARE_IPC, error) != 0)
             return -1;
-        }
-      else if (strcmp (arg, "--unshare-pid") == 0)
-        {
+          break;
+        case OPTION_UNSHARE_PID:
           if (apply && bwrap_options_unshare (opts, BWRAP_UNSHARE_PID, error) != 0)
             return -1;
-        }
-      else if (strcmp (arg, "--unshare-net") == 0)
-        {
+          break;
+        case OPTION_UNSHARE_NET:
           if (apply && bwrap_options_unshare (opts, BWRAP_UNSHARE_NET, error) != 0)
             return -1;
-        }
-      else if (strcmp (arg, "--unshare-uts") == 0)
-        {
+          break;
+        case OPTION_UNSHARE_UTS:
           if (apply && bwrap_options_unshare (opts, BWRAP_UNSHARE_UTS, error) != 0)
             return -1;
-        }
-      else if (strcmp (arg, "--unshare-cgroup") == 0)
-        {
+          break;
+        case OPTION_UNSHARE_CGROUP:
           if (apply && bwrap_options_unshare (opts, BWRAP_UNSHARE_CGROUP, error) != 0)
             return -1;
-        }
-      else if (strcmp (arg, "--unshare-cgroup-try") == 0)
-        {
+          break;
+        case OPTION_UNSHARE_CGROUP_TRY:
           if (apply && bwrap_options_unshare (opts, BWRAP_UNSHARE_CGROUP_TRY, error) != 0)
             return -1;
-        }
-      /* Begin here the newer --share variants */
-      else if (strcmp (arg, "--share-net") == 0)
-        {
+          break;
+        case OPTION_SHARE_NET:
           if (apply && bwrap_options_unshare (opts, BWRAP_SHARE_NET, error) != 0)
             return -1;
-        }
-      /* End --share variants, other arguments begin */
-      else if (strcmp (arg, "--chdir") == 0)
-        {
-          if (argc < 2)
-            return set_error (error, "--chdir takes one argument");
-
+          break;
+        case OPTION_CHDIR:
           if (apply && bwrap_options_set_chdir (opts, argv[1], error) != 0)
             return -1;
-
-          argv++;
-          argc--;
-        }
-      else if (strcmp (arg, "--disable-userns") == 0)
-        {
+          break;
+        case OPTION_DISABLE_USERNS:
           if (apply && bwrap_options_disable_userns (opts, error) != 0)
             return -1;
-        }
-      else if (strcmp (arg, "--assert-userns-disabled") == 0)
-        {
+          break;
+        case OPTION_ASSERT_USERNS_DISABLED:
           if (apply && bwrap_options_assert_userns_disabled (opts, error) != 0)
             return -1;
-        }
-      else if (strcmp (arg, "--remount-ro") == 0)
-        {
-          if (argc < 2)
-            return set_error (error, "--remount-ro takes one argument");
-
+          break;
+        case OPTION_REMOUNT_RO:
           if (apply && bwrap_options_remount_ro (opts, argv[1], error) != 0)
             return -1;
-
-          argv++;
-          argc--;
-        }
-      else if (strcmp (arg, "--bind") == 0 ||
-               strcmp (arg, "--bind-try") == 0)
-        {
-          if (argc < 3)
-            return set_error (error, "%s takes two arguments", arg);
-
+          break;
+        case OPTION_BIND:
+        case OPTION_BIND_TRY:
           if (apply && bwrap_options_bind (opts, argv[1], argv[2],
-                                  strcmp (arg, "--bind-try") == 0, error) != 0)
+                                  id == OPTION_BIND_TRY, error) != 0)
             return -1;
-
-          argv += 2;
-          argc -= 2;
-        }
-      else if (strcmp (arg, "--ro-bind") == 0 ||
-               strcmp (arg, "--ro-bind-try") == 0)
-        {
-          if (argc < 3)
-            return set_error (error, "%s takes two arguments", arg);
-
+          break;
+        case OPTION_RO_BIND:
+        case OPTION_RO_BIND_TRY:
           if (apply && bwrap_options_ro_bind (opts, argv[1], argv[2],
-                                     strcmp (arg, "--ro-bind-try") == 0, error) != 0)
+                                     id == OPTION_RO_BIND_TRY, error) != 0)
             return -1;
-
-          argv += 2;
-          argc -= 2;
-        }
-      else if (strcmp (arg, "--dev-bind") == 0 ||
-               strcmp (arg, "--dev-bind-try") == 0)
-        {
-          if (argc < 3)
-            return set_error (error, "%s takes two arguments", arg);
-
+          break;
+        case OPTION_DEV_BIND:
+        case OPTION_DEV_BIND_TRY:
           if (apply && bwrap_options_dev_bind (opts, argv[1], argv[2],
-                                      strcmp (arg, "--dev-bind-try") == 0, error) != 0)
+                                      id == OPTION_DEV_BIND_TRY, error) != 0)
             return -1;
-
-          argv += 2;
-          argc -= 2;
-        }
-      else if (strcmp (arg, "--proc") == 0)
-        {
-          if (argc < 2)
-            return set_error (error, "--proc takes an argument");
-
+          break;
+        case OPTION_PROC:
           if (apply && bwrap_options_proc (opts, argv[1], error) != 0)
             return -1;
-
-          argv += 1;
-          argc -= 1;
-        }
-      else if (strcmp (arg, "--exec-label") == 0)
-        {
-          if (argc < 2)
-            return set_error (error, "--exec-label takes an argument");
-
+          break;
+        case OPTION_EXEC_LABEL:
           if (apply && bwrap_options_set_exec_label (opts, argv[1], error) != 0)
             return -1;
-
-          argv += 1;
-          argc -= 1;
-        }
-      else if (strcmp (arg, "--file-label") == 0)
-        {
-          if (argc < 2)
-            return set_error (error, "--file-label takes an argument");
-
+          break;
+        case OPTION_FILE_LABEL:
           if (apply && bwrap_options_set_file_label (opts, argv[1], error) != 0)
             return -1;
-
-          argv += 1;
-          argc -= 1;
-        }
-      else if (strcmp (arg, "--dev") == 0)
-        {
-          if (argc < 2)
-            return set_error (error, "--dev takes an argument");
-
+          break;
+        case OPTION_DEV:
           if (apply && bwrap_options_dev (opts, argv[1], error) != 0)
             return -1;
-
-          argv += 1;
-          argc -= 1;
-        }
-      else if (strcmp (arg, "--tmpfs") == 0)
-        {
-          if (argc < 2)
-            return set_error (error, "--tmpfs takes an argument");
-
+          break;
+        case OPTION_TMPFS:
           if (apply && bwrap_options_tmpfs (opts, argv[1], error) != 0)
             return -1;
-
-          argv += 1;
-          argc -= 1;
-        }
-      else if (strcmp (arg, "--mqueue") == 0)
-        {
-          if (argc < 2)
-            return set_error (error, "--mqueue takes an argument");
-
+          break;
+        case OPTION_MQUEUE:
           if (apply && bwrap_options_mqueue (opts, argv[1], error) != 0)
             return -1;
-
-          argv += 1;
-          argc -= 1;
-        }
-      else if (strcmp (arg, "--dir") == 0)
-        {
-          if (argc < 2)
-            return set_error (error, "--dir takes an argument");
-
+          break;
+        case OPTION_DIR:
           if (apply && bwrap_options_dir (opts, argv[1], error) != 0)
             return -1;
-
-          argv += 1;
-          argc -= 1;
-        }
-      else if (strcmp (arg, "--file") == 0)
-        {
-          if (argc < 3)
-            return set_error (error, "--file takes two arguments");
-
+          break;
+        case OPTION_FILE:
           if (parse_fd (argv[1], &the_fd, error) != 0)
             return -1;
 
           if (apply && bwrap_options_file (opts, the_fd, argv[2], error) != 0)
             return -1;
-
-          argv += 2;
-          argc -= 2;
-        }
-      else if (strcmp (arg, "--bind-data") == 0)
-        {
-          if (argc < 3)
-            return set_error (error, "--bind-data takes two arguments");
-
+          break;
+        case OPTION_BIND_DATA:
           if (parse_fd (argv[1], &the_fd, error) != 0)
             return -1;
 
           if (apply && bwrap_options_bind_data (opts, the_fd, argv[2], error) != 0)
             return -1;
-
-          argv += 2;
-          argc -= 2;
-        }
-      else if (strcmp (arg, "--ro-bind-data") == 0)
-        {
-          if (argc < 3)
-            return set_error (error, "--ro-bind-data takes two arguments");
-
+          break;
+        case OPTION_RO_BIND_DATA:
           if (parse_fd (argv[1], &the_fd, error) != 0)
             return -1;
 
           if (apply && bwrap_options_ro_bind_data (opts, the_fd, argv[2], error) != 0)
             return -1;
-
-          argv += 2;
-          argc -= 2;
-        }
-      else if (strcmp (arg, "--symlink") == 0)
-        {
-          if (argc < 3)
-            return set_error (error, "--symlink takes two arguments");
-
+          break;
+        case OPTION_SYMLINK:
           if (apply && bwrap_options_symlink (opts, argv[1], argv[2], error) != 0)
             return -1;
-
-          argv += 2;
-          argc -= 2;
-        }
-      else if (strcmp (arg, "--lock-file") == 0)
-        {
-          if (argc < 2)
-            return set_error (error, "--lock-file takes an argument");
-
+          break;
+        case OPTION_LOCK_FILE:
           if (apply && bwrap_options_lock_file (opts, argv[1], error) != 0)
             return -1;
-
-          argv += 1;
-          argc -= 1;
-        }
-      else if (strcmp (arg, "--sync-fd") == 0)
-        {
-          if (argc < 2)
-            return set_error (error, "--sync-fd takes an argument");
-
+          break;
+        case OPTION_SYNC_FD:
           if (parse_fd (argv[1], &the_fd, error) != 0)
             return -1;
 
           if (apply && bwrap_options_set_sync_fd (opts, the_fd, error) != 0)
             return -1;
-
-          argv += 1;
-          argc -= 1;
-        }
-      else if (strcmp (arg, "--block-fd") == 0)
-        {
-          if (argc < 2)
-            return set_error (error, "--block-fd takes an argument");
-
+          break;
+        case OPTION_BLOCK_FD:
           if (parse_fd (argv[1], &the_fd, error) != 0)
             return -1;
 
           if (apply && bwrap_options_set_block_fd (opts, the_fd, error) != 0)
             return -1;
-
-          argv += 1;
-          argc -= 1;
-        }
-      else if (strcmp (arg, "--userns-block-fd") == 0)
-        {
-          if (argc < 2)
-            return set_error (error, "--userns-block-fd takes an argument");
-
+          break;
+        case OPTION_USERNS_BLOCK_FD:
           if (parse_fd (argv[1], &the_fd, error) != 0)
             return -1;
 
           if (apply && bwrap_options_set_userns_block_fd (opts, the_fd, error) != 0)
             return -1;
-
-          argv += 1;
-          argc -= 1;
-        }
-      else if (strcmp (arg, "--info-fd") == 0)
-        {
-          if (argc < 2)
-            return set_error (error, "--info-fd takes an argument");
-
+          break;
+        case OPTION_INFO_FD:
           if (parse_fd (argv[1], &the_fd, error) != 0)
             return -1;
 
           if (apply && bwrap_options_set_info_fd (opts, the_fd, error) != 0)
             return -1;
-
-          argv += 1;
-          argc -= 1;
-        }
-      else if (strcmp (arg, "--json-status-fd") == 0)
-        {
-          if (argc < 2)
-            return set_error (error, "--json-status-fd takes an argument");
-
+          break;
+        case OPTION_JSON_STATUS_FD:
           if (parse_fd (argv[1], &the_fd, error) != 0)
             return -1;
 
           if (apply && bwrap_options_set_json_status_fd (opts, the_fd, error) != 0)
             return -1;
-
-          argv += 1;
-          argc -= 1;
-        }
-      else if (strcmp (arg, "--seccomp") == 0)
-        {
-          if (argc < 2)
-            return set_error (error, "--seccomp takes an argument");
-
+          break;
+        case OPTION_SECCOMP:
           if (parse_fd (argv[1], &the_fd, error) != 0)
             return -1;
 
           if (apply && bwrap_options_seccomp_fd (opts, the_fd, error) != 0)
             return -1;
-
-          argv += 1;
-          argc -= 1;
-        }
-      else if (strcmp (arg, "--add-seccomp-fd") == 0)
-        {
-          if (argc < 2)
-            return set_error (error, "--add-seccomp-fd takes an argument");
-
+          break;
+        case OPTION_ADD_SECCOMP_FD:
           if (parse_fd (argv[1], &the_fd, error) != 0)
             return -1;
 
           if (apply && bwrap_options_add_seccomp_fd (opts, the_fd, error) != 0)
             return -1;
-
-          argv += 1;
-          argc -= 1;
-        }
-      else if (strcmp (arg, "--userns") == 0)
-        {
-          if (argc < 2)
-            return set_error (error, "--userns takes an argument");
-
+          break;
+        case OPTION_USERNS:
           if (parse_fd (argv[1], &the_fd, error) != 0)
             return -1;
 
           if (apply && bwrap_options_set_userns_fd (opts, the_fd, error) != 0)
             return -1;
-
-          argv += 1;
-          argc -= 1;
-        }
-      else if (strcmp (arg, "--userns2") == 0)
-        {
-          if (argc < 2)
-            return set_error (error, "--userns2 takes an argument");
-
+          break;
+        case OPTION_USERNS2:
           if (parse_fd (argv[1], &the_fd, error) != 0)
             return -1;
 
           if (apply && bwrap_options_set_userns2_fd (opts, the_fd, error) != 0)
             return -1;
-
-          argv += 1;
-          argc -= 1;
-        }
-      else if (strcmp (arg, "--pidns") == 0)
-        {
-          if (argc < 2)
-            return set_error (error, "--pidns takes an argument");
-
+          break;
+        case OPTION_PIDNS:
           if (parse_fd (argv[1], &the_fd, error) != 0)
             return -1;
 
           if (apply && bwrap_options_set_pidns_fd (opts, the_fd, error) != 0)
             return -1;
-
-          argv += 1;
-          argc -= 1;
-        }
-      else if (strcmp (arg, "--clearenv") == 0)
-        {
+          break;
+        case OPTION_CLEARENV:
           if (apply && bwrap_options_clearenv (opts, error) != 0)
             return -1;
-        }
-      else if (strcmp (arg, "--setenv") == 0)
-        {
-          if (argc < 3)
-            return set_error (error, "--setenv takes two arguments");
-
+          break;
+        case OPTION_SETENV:
           if (apply && bwrap_options_setenv (opts, argv[1], argv[2], error) != 0)
             return -1;
-
-          argv += 2;
-          argc -= 2;
-        }
-      else if (strcmp (arg, "--unsetenv") == 0)
-        {
-          if (argc < 2)
-            return set_error (error, "--unsetenv takes an argument");
-
+          break;
+        case OPTION_UNSETENV:
           if (apply && bwrap_options_unsetenv (opts, argv[1], error) != 0)
             return -1;
-
-          argv += 1;
-          argc -= 1;
-        }
-      else if (strcmp (arg, "--uid") == 0)
-        {
-          if (argc < 2)
-            return set_error (error, "--uid takes an argument");
-
+          break;
+        case OPTION_UID:
           if (parse_id (argv[1], "uid", &the_id, error) != 0)
             return -1;
 
           if (apply && bwrap_options_set_uid (opts, (uid_t) the_id, error) != 0)
             return -1;
-
-          argv += 1;
-          argc -= 1;
-        }
-      else if (strcmp (arg, "--gid") == 0)
-        {
-          if (argc < 2)
-            return set_error (error, "--gid takes an argument");
-
+          break;
+        case OPTION_GID:
           if (parse_id (argv[1], "gid", &the_id, error) != 0)
             return -1;
 
           if (apply && bwrap_options_set_gid (opts, (gid_t) the_id, error) != 0)
             return -1;
-
-          argv += 1;
-          argc -= 1;
-        }
-      else if (strcmp (arg, "--hostname") == 0)
-        {
-          if (argc < 2)
-            return set_error (error, "--hostname takes an argument");
-
+          break;
+        case OPTION_HOSTNAME:
           if (apply && bwrap_options_set_hostname (opts, argv[1], error) != 0)
             return -1;
-
-          argv += 1;
-          argc -= 1;
-        }
-      else if (strcmp (arg, "--new-session") == 0)
-        {
+          break;
+        case OPTION_NEW_SESSION:
           if (apply && bwrap_options_new_session (opts, error) != 0)
             return -1;
-        }
-      else if (strcmp (arg, "--die-with-parent") == 0)
-        {
+          break;
+        case OPTION_DIE_WITH_PARENT:
           if (apply && bwrap_options_die_with_parent (opts, error) != 0)
             return -1;
-        }
-      else if (strcmp (arg, "--as-pid-1") == 0)
-        {
+          break;
+        case OPTION_AS_PID_1:
           if (apply && bwrap_options_as_pid_1 (opts, error) != 0)
             return -1;
-        }
-      else if (strcmp (arg, "--cap-add") == 0)
-        {
-          if (argc < 2)
-            return set_error (error, "--cap-add takes an argument");
-
+          break;
+        case OPTION_CAP_ADD:
           if (apply && bwrap_options_cap_add (opts, argv[1], error) != 0)
             return -1;
-
-          argv += 1;
-          argc -= 1;
-        }
-      else if (strcmp (arg, "--cap-drop") == 0)
-        {
-          if (argc < 2)
-            return set_error (error, "--cap-drop takes an argument");
-
+          break;
+        case OPTION_CAP_DROP:
           if (apply && bwrap_options_cap_drop (opts, argv[1], error) != 0)
             return -1;
-
-          argv += 1;
-          argc -= 1;
-        }
-      else if (strcmp (arg, "--perms") == 0)
-        {
-          if (argc < 2)
-            return set_error (error, "--perms takes an argument");
-
+          break;
+        case OPTION_PERMS:
           if (apply && next_perms_check_twice (opts, error) != 0)
             return -1;
 
@@ -1940,107 +1695,75 @@ parse_args_recurse (bwrap_options  *opts,
 
           if (apply && next_perms_apply (opts, perms, error) != 0)
             return -1;
+          break;
+        case OPTION_SIZE:
+          {
+            unsigned long long size;
+            char *endptr = NULL;
 
-          argv += 1;
-          argc -= 1;
-        }
-      else if (strcmp (arg, "--size") == 0)
-        {
-          unsigned long long size;
-          char *endptr = NULL;
+            errno = 0;  /* reset errno so we can detect ERANGE from strtoull */
 
-          if (argc < 2)
-            return set_error (error, "--size takes an argument");
+            size = strtoull (argv[1], &endptr, 0);
 
-          errno = 0;  /* reset errno so we can detect ERANGE from strtoull */
+            /* isdigit: Not only check that the first digit is not '\0', but
+             * simultaneously guard against negative numbers or preceding
+             * spaces. */
+            if (errno != 0  /* from strtoull */
+                || !isdigit (argv[1][0])
+                || endptr == NULL
+                || *endptr != '\0'
+                || size == 0)
+              return set_error (error, "--size takes a non-zero number of bytes");
 
-          size = strtoull (argv[1], &endptr, 0);
-
-          /* isdigit: Not only check that the first digit is not '\0', but
-           * simultaneously guard against negative numbers or preceding
-           * spaces. */
-          if (errno != 0  /* from strtoull */
-              || !isdigit (argv[1][0])
-              || endptr == NULL
-              || *endptr != '\0'
-              || size == 0)
-            return set_error (error, "--size takes a non-zero number of bytes");
-
-          if (apply && bwrap_options_next_size (opts, (size_t) size, error) != 0)
-            return -1;
-
-          argv += 1;
-          argc -= 1;
-        }
-      else if (strcmp (arg, "--chmod") == 0)
-        {
-          if (argc < 3)
-            return set_error (error, "--chmod takes two arguments");
-
+            if (apply && bwrap_options_next_size (opts, (size_t) size, error) != 0)
+              return -1;
+          }
+          break;
+        case OPTION_CHMOD:
           if (parse_octal (argv[1], "--chmod", &perms, error) != 0)
             return -1;
 
           if (apply && bwrap_options_chmod (opts, (unsigned) perms, argv[2], error) != 0)
             return -1;
-
-          argv += 2;
-          argc -= 2;
-        }
-      else if (strcmp (arg, "--") == 0)
-        {
-          argv += 1;
-          argc -= 1;
           break;
-        }
-      else if (*arg == '-')
-        {
+        case OPTION_FROM:
+        case OPTION_WRITABLE:
+        case OPTION_UNKNOWN:
+        default:
           if (!apply)
             return 1; /* Frontends may recognize additional options. */
+          if (opts->unknown_option_handler == NULL)
+            return set_error (error, "Unknown option %s", arg);
 
-          if (opts->unknown_option_handler != NULL)
-            {
-              int consumed = 0;
-              int handled = opts->unknown_option_handler (arg, argv + 1, argc - 1,
-                                                          &consumed,
-                                                          opts->unknown_option_user_data,
-                                                          error);
+          consumed = 0;
+          {
+            int handled = opts->unknown_option_handler (arg, argv + 1, argc - 1,
+                                                        &consumed,
+                                                        opts->unknown_option_user_data,
+                                                        error);
 
-              if (handled < 0)
-                return -1;
-
-              if (handled > 0 || consumed < 0 || consumed > argc - 1)
-                return set_error (error, "Unknown option %s", arg);
-
-              /* Leave the option itself at argv[0] so that the common
-               * tail advances past it and runs the --perms and --size
-               * checks: an option of the embedder is not a modifier, and a
-               * --perms or --size in front of it must be reported rather
-               * than silently carried over to the next operation. */
-              argv += consumed;
-              argc -= consumed;
-            }
-          else
-            {
+            if (handled < 0)
+              return -1;
+            if (handled > 0 || consumed < 0 || consumed > argc - 1)
               return set_error (error, "Unknown option %s", arg);
-            }
-        }
-      else
-        {
+          }
           break;
         }
 
-      /* If --perms was set for the current action but the current action
-       * didn't consume the setting, apparently --perms wasn't suitable for
-       * this action. */
-      if (apply && !is_modifier_option (arg) && opts->next_perms >= 0)
-        return set_error (error, "--perms must be followed by an option that creates a file");
+      /* Source selectors are top-level configuration, not entries in the
+       * ordered operation stream. Unknown extension options still form a
+       * barrier unless the preceding modifier was consumed. */
+      if (apply && (definition == NULL ||
+                    (definition->scope != CONFIG_MODIFIER && definition->scope != CONFIG_SOURCE)))
+        {
+          if (opts->next_perms >= 0)
+            return set_error (error, "--perms must be followed by an option that creates a file");
+          if (opts->next_size_arg != 0)
+            return set_error (error, "--size must be followed by --tmpfs");
+        }
 
-      /* Similarly for --size. */
-      if (apply && !is_modifier_option (arg) && opts->next_size_arg != 0)
-        return set_error (error, "--size must be followed by --tmpfs");
-
-      argv++;
-      argc--;
+      argv += 1 + consumed;
+      argc -= 1 + consumed;
       if (single_option)
         break;
     }
@@ -2066,7 +1789,11 @@ bwrap_options_parse_argv (bwrap_options    *opts,
   if (opts->help_requested || opts->version_requested)
     return 0;
 
-  return bwrap_options_set_command (opts, argc, (const char *const *) argvp, error);
+  /* Embedders can parse just the options and supply the command later. */
+  if (argc == 0)
+    return bwrap_options_set_command (opts, 0, NULL, error);
+
+  return bwrap_options_finish_config (opts, argc, (const char *const *) argvp, error);
 }
 
 static int
@@ -2086,9 +1813,6 @@ config_option (bwrap_options    *opts,
 
   if (name == NULL || name[0] == '\0' || name[0] == '-' || strchr (name, '=') != NULL)
     return set_error (error, "Invalid configuration option name (expected a name without -- or =)");
-
-  if (strcmp (name, "args") == 0 || strcmp (name, "help") == 0 || strcmp (name, "version") == 0)
-    return set_error (error, "Configuration does not support --%s", name);
 
   if (argc < 0 || argc >= MAX_ARGS || (argc > 0 && argv == NULL))
     return set_error (error, "Invalid argument count for configuration option --%s", name);
@@ -2163,6 +1887,10 @@ bwrap_options_finish_config (bwrap_options    *opts,
     return set_error (error, "--size must be followed by --tmpfs");
 
   if (bwrap_config_validate_command (argc, argv, error) != 0)
+    return -1;
+
+  if (bwrap_options_unshare (opts, BWRAP_UNSHARE_PID, error) != 0 ||
+      bwrap_options_die_with_parent (opts, error) != 0)
     return -1;
 
   return bwrap_options_set_command (opts, argc, argv, error);

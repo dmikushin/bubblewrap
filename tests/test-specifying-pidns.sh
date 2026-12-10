@@ -17,12 +17,20 @@ else
     SANDBOX1PID=$(extract_child_pid info.json)
 
     ASAN_OPTIONS=detect_leaks=0 LSAN_OPTIONS=detect_leaks=0 \
-    $RUN --userns 11 --pidns 12 readlink /proc/self/ns/pid > sandbox2-pidns 11< /proc/$SANDBOX1PID/ns/user 12< /proc/$SANDBOX1PID/ns/pid
+    $RUN --userns 11 --pidns 12 --as-pid-1 --proc /proc sh -c '
+        test "$$" = 1 && readlink /proc/self/ns/pid
+    ' > sandbox2-pidns 11< /proc/$SANDBOX1PID/ns/user 12< /proc/$SANDBOX1PID/ns/pid
+    status=0
+    ASAN_OPTIONS=detect_leaks=0 LSAN_OPTIONS=detect_leaks=0 \
+    $RUN --userns 11 --pidns 12 --as-pid-1 sh -c 'exit 37' \
+        11< /proc/$SANDBOX1PID/ns/user 12< /proc/$SANDBOX1PID/ns/pid || status=$?
     echo foo > donepipe
 
-    assert_files_equal sandbox-pidns sandbox2-pidns
+    test "$status" = 37
+    test -s sandbox2-pidns
+    ! cmp -s sandbox-pidns sandbox2-pidns || exit 1
 
-    rm donepipe info.json sandbox-pidns
+    rm donepipe info.json sandbox-pidns sandbox2-pidns
 
     echo "ok - Test --pidns"
 fi

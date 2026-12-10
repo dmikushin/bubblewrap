@@ -417,6 +417,9 @@ if(BWRAP_TESTS)
     find_program(PYTHON_PROGRAM ${BWRAP_PYTHON} REQUIRED)
   endif()
 
+  add_test(NAME configuration-reference
+    COMMAND ${PYTHON_PROGRAM} ${CMAKE_CURRENT_SOURCE_DIR}/ci/render-config-reference.py --check)
+
   # The tests look for try-syscall in $G_TEST_BUILDDIR/tests and for the
   # helper scripts in $G_TEST_SRCDIR/tests.
   set(test_environment

@@ -161,8 +161,6 @@ read_config (ConfigReader *reader, bwrap_options *opts, ArgList *command,
 
   for (;;)
     {
-      const char *key;
-
       if (next_event (reader) != 0)
         return -1;
       if (reader->event.type == YAML_MAPPING_END_EVENT)
@@ -170,44 +168,47 @@ read_config (ConfigReader *reader, bwrap_options *opts, ArgList *command,
       if (reader->event.type != YAML_SCALAR_EVENT)
         return config_error (reader, reader->event.start_mark, "expected a configuration key");
 
-      key = (const char *) reader->event.data.scalar.value;
-      if (strcmp (key, "options") == 0)
+      switch (bwrap_config_field_id ((const char *) reader->event.data.scalar.value))
         {
+        case BWRAP_CONFIG_FIELD_OPTIONS:
           if (have_options)
             return config_error (reader, reader->event.start_mark, "duplicate 'options' key");
           have_options = true;
           if (read_options (reader, opts) != 0)
             return -1;
-        }
-      else if (strcmp (key, "command") == 0)
-        {
+          break;
+
+        case BWRAP_CONFIG_FIELD_COMMAND:
           if (have_command)
             return config_error (reader, reader->event.start_mark, "duplicate 'command' key");
           have_command = true;
           command_mark = reader->event.start_mark;
           if (read_args (reader, command) != 0)
             return -1;
-        }
-      else if (strcmp (key, "from") == 0)
-        {
+          break;
+
+        case BWRAP_CONFIG_FIELD_FROM:
           if (source->from != NULL)
             return config_error (reader, reader->event.start_mark, "duplicate 'from' key");
           if (expect (reader, YAML_SCALAR_EVENT, "'from' must be a scalar") != 0)
             return -1;
           source->owned_from = xstrdup ((const char *) reader->event.data.scalar.value);
           source->from = source->owned_from;
-        }
-      else if (strcmp (key, "writable") == 0)
-        {
+          break;
+
+        case BWRAP_CONFIG_FIELD_WRITABLE:
           if (source->writable != NULL)
             return config_error (reader, reader->event.start_mark, "duplicate 'writable' key");
           if (expect (reader, YAML_SCALAR_EVENT, "'writable' must be a scalar") != 0)
             return -1;
           source->owned_writable = xstrdup ((const char *) reader->event.data.scalar.value);
           source->writable = source->owned_writable;
+          break;
+
+        case BWRAP_CONFIG_FIELD_UNKNOWN:
+        default:
+          return config_error (reader, reader->event.start_mark, "unknown configuration key");
         }
-      else
-        return config_error (reader, reader->event.start_mark, "unknown configuration key");
     }
 
   if (!have_command)

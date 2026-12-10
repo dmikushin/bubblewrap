@@ -119,6 +119,18 @@ BWRAP_API int bwrap_options_finish_config (bwrap_options    *opts,
                                          const char *const argv[],
                                          char            **error);
 
+/* Recognize a top-level field in a structured configuration. */
+typedef enum
+{
+  BWRAP_CONFIG_FIELD_UNKNOWN = 0,
+  BWRAP_CONFIG_FIELD_FROM,
+  BWRAP_CONFIG_FIELD_WRITABLE,
+  BWRAP_CONFIG_FIELD_OPTIONS,
+  BWRAP_CONFIG_FIELD_COMMAND,
+} BwrapConfigField;
+
+BWRAP_API BwrapConfigField bwrap_config_field_id (const char *name);
+
 /* Validate configuration syntax without applying operations or accessing
  * resources. The option validator returns 1 for an unknown option name so
  * a frontend can check its own options. Both return 0 on success and -1

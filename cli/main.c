@@ -82,6 +82,12 @@ main (int argc, char **argv)
       goto out;
     }
 
+  if (!bwrap_options_has_command (opts))
+    {
+      fprintf (stderr, "bwrap: Configuration requires a non-empty command\n");
+      goto out;
+    }
+
   if (!config_file && bwrap_source_validate (&source, &error) != 0)
     goto out;
 

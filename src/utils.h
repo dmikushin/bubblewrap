@@ -64,8 +64,6 @@ void  die_oom (void) __attribute__((__noreturn__));
 int   label_validate (const char *label,
                       char      **error);
 
-void  fork_intermediate_child (void);
-
 void *xmalloc (size_t size);
 void *xcalloc (size_t size);
 void *xrealloc (void  *ptr,
