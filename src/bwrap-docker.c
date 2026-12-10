@@ -45,6 +45,7 @@
 #define SNAPSHOTTER_DEFAULT \
   "/var/lib/containerd/io.containerd.snapshotter.v1.overlayfs"
 #define BROKER_TIMEOUT_MS 120000
+#define MAX_IMAGE_LAYERS 128
 
 #ifndef BWRAP_DOCKER_BROKER_BUILD_PATH
 #define BWRAP_DOCKER_BROKER_BUILD_PATH ""
@@ -77,6 +78,95 @@ set_error (char      **error,
 
   *error = message;
   return -1;
+}
+
+int
+bwrap_docker_option (const char *option, const char *const *args,
+                     int n_args, int *consumed, void *user_data,
+                     char **error)
+{
+  BwrapDockerOptions *docker = user_data;
+  const char *equals = strchr (option, '=');
+  size_t len = equals ? (size_t) (equals - option) : strlen (option);
+  const char *name;
+  const char *value;
+  char **slot;
+
+  if (len == sizeof ("--docker-image") - 1 &&
+      memcmp (option, "--docker-image", len) == 0)
+    {
+      name = "--docker-image";
+      slot = &docker->image;
+    }
+  else if (len == sizeof ("--docker-writable") - 1 &&
+           memcmp (option, "--docker-writable", len) == 0)
+    {
+      name = "--docker-writable";
+      slot = &docker->writable;
+    }
+  else
+    return 1;
+
+  value = equals ? equals + 1 : n_args > 0 ? args[0] : NULL;
+  if (value == NULL || value[0] == '\0' || value[0] == '-')
+    return set_error (error, "%s takes an argument", name);
+  if (*slot != NULL)
+    return set_error (error, "%s may be given only once", name);
+
+  *slot = xstrdup (value);
+  *consumed = equals ? 0 : 1;
+  return 0;
+}
+
+int
+bwrap_docker_options_apply (BwrapDockerOptions *docker, bwrap_options *opts,
+                            char **error)
+{
+  int layer_fds[MAX_IMAGE_LAYERS];
+  size_t n_layers = 0;
+  size_t i;
+  int status;
+
+  if (docker->image == NULL)
+    {
+      if (docker->writable != NULL)
+        return set_error (error, "--docker-writable only makes sense together with --docker-image");
+      return 0;
+    }
+
+  if (geteuid () != getuid () || getegid () != getgid ())
+    return set_error (error, "--docker-image is not available when bwrap runs with elevated privileges (it is installed setuid)");
+  if (docker->writable != NULL && docker->writable[0] != '/')
+    return set_error (error, "the writable directory must be an absolute path");
+
+  if (bwrap_docker_apply_image_env (docker->image, opts, error) != 0 ||
+      bwrap_docker_resolve_layers (docker->image, layer_fds, MAX_IMAGE_LAYERS,
+                                   &n_layers, error) != 0)
+    return -2;
+
+  if (docker->writable != NULL && mkdir_with_parents (docker->writable, 0755, TRUE) != 0)
+    {
+      set_error (error, "the writable directory %s could not be created: %s",
+                 docker->writable, strerror (errno));
+      status = -2;
+    }
+  else
+    status = bwrap_options_set_rootfs_layers (opts, layer_fds, n_layers,
+                                              docker->writable, error);
+
+  if (status != 0)
+    for (i = 0; i < n_layers; i++)
+      close (layer_fds[i]);
+
+  return status;
+}
+
+void
+bwrap_docker_options_clear (BwrapDockerOptions *docker)
+{
+  free (docker->image);
+  free (docker->writable);
+  *docker = (BwrapDockerOptions) { 0 };
 }
 
 static char *

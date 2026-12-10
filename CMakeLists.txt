@@ -173,8 +173,9 @@ if(BWRAP_DOCKER)
   target_link_libraries(bwrap_docker PUBLIC bwrap_static)
 endif()
 
-add_executable(bwrap cli/main.c)
-target_link_libraries(bwrap PRIVATE bwrap_static)
+pkg_check_modules(LIBYAML REQUIRED IMPORTED_TARGET yaml-0.1)
+add_executable(bwrap cli/main.c cli/config-yaml.c)
+target_link_libraries(bwrap PRIVATE bwrap_static PkgConfig::LIBYAML)
 if(TARGET bwrap_docker)
   target_link_libraries(bwrap PRIVATE bwrap_docker)
   target_compile_definitions(bwrap PRIVATE BWRAP_DOCKER)
@@ -472,13 +473,16 @@ if(BWRAP_TESTS)
   set_tests_properties(test-utils ${script_tests} PROPERTIES
     ENVIRONMENT "${test_environment}")
 
+  add_test(NAME example/config.yml
+    COMMAND $<TARGET_FILE:bwrap> ${CMAKE_CURRENT_SOURCE_DIR}/examples/config.yml)
+
   # The Python extension is optional: without Python development files the
   # module and its test are simply not built.
   if(TARGET bwrap_python)
     add_test(NAME test_libbwrap.py
       COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_libbwrap.py)
     set_tests_properties(test_libbwrap.py PROPERTIES
-      ENVIRONMENT "PYTHONPATH=${CMAKE_CURRENT_BINARY_DIR}/python")
+      ENVIRONMENT "PYTHONPATH=${CMAKE_CURRENT_BINARY_DIR}/python;BWRAP=$<TARGET_FILE:bwrap>")
 
     # The examples are run against the module that was just built, so they
     # cannot rot.

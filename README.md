@@ -113,6 +113,57 @@ and `bwrap/libexec` holds `bwrap-ssh-init`, `dropbearkey` and
 install with `cmake --install` puts the package into Python's site
 directory and those programs into `libexec/bwrap`.
 
+Running from a YAML configuration
+---------------------------------
+
+Pass a single `.yml` or `.yaml` file instead of command-line options:
+
+```sh
+bwrap examples/config.yml
+```
+
+The file contains one mapping with a required `command` and an optional
+`options` list. Each option is a one-entry mapping: use the long option name
+without `--` as the key, and its arguments as a list (`[]` for a flag).
+Operations are applied in list order, including repeated options. `command`
+is a nonempty argument vector, not a shell expression. Paths resolve relative
+to the current working directory, just as on the command line.
+
+For instance, `- setenv: [GREETING, 'hello from bwrap']` is equivalent to
+`--setenv GREETING 'hello from bwrap'`. An operation must supply all its own
+arguments. `help`, `version` and `args` are CLI controls, not YAML operations.
+Options that take a file descriptor refer to an open descriptor in the calling
+process. CLI options are not merged with the file. To execute a program named
+`program.yml`, use `bwrap -- ./program.yml`.
+
+In Python, pass the decoded mapping directly, without an intermediate file:
+
+```python
+import bwrap
+
+sandbox = bwrap.spawn_config({
+    "options": [{"ro-bind-try": [path, path]}
+                for path in ("/usr", "/lib", "/lib64")],
+    "command": ["/usr/bin/true"],
+})
+status = sandbox.wait()
+```
+
+Pass argument values as strings in a decoded mapping. In a YAML file shared
+with a Python caller, quote values that a YAML decoder might turn into numbers,
+booleans or nulls. The CLI uses libyaml to decode the file; the Python API does
+not require a YAML library.
+
+Launchers can call `bwrap.parse_config(mapping)` before deciding what to
+run. It returns a new mapping with ordered `options` and, if supplied,
+`command`. It checks syntax and argument counts without applying options,
+accessing paths or file descriptors, contacting Docker, or starting a
+sandbox. A launcher can leave `command` out, authorize the returned
+operations, add its own operations and command, and pass the result to
+`spawn_config()`. Syntax validation does not authorize any operation;
+checks that require sandbox state or external resources belong to the
+application stage.
+
 Booting from a Docker image
 ---------------------------
 

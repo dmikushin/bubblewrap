@@ -62,6 +62,7 @@ if dpkg-vendor --derives-from Debian; then
         docbook-xsl \
         libcap-dev \
         libselinux1-dev \
+        libyaml-dev \
         ninja-build \
         pkg-config \
         python3 \
@@ -88,6 +89,7 @@ if command -v yum; then
         libtsan \
         libubsan \
         libxslt \
+        libyaml-devel \
         ninja-build \
         redhat-rpm-config \
         rsync \

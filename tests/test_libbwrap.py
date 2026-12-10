@@ -13,6 +13,7 @@ import atexit
 import gc
 import os
 import shutil
+import subprocess
 import tempfile
 import threading
 import time
@@ -383,6 +384,123 @@ class BackgroundSandboxTest(unittest.TestCase):
 
         self.assertEqual(errors, [])
         self.assertFalse(os.path.exists(self.atexit_marker))
+
+
+class ConfigSandboxTest(unittest.TestCase):
+    def test_parse_config_returns_independent_ordered_operations(self):
+        first = ["NAME", "first"]
+        second = ["NAME", "second"]
+        options = [{"setenv": first}, {"setenv": second}]
+        command = ["/bin/sh", "with a space", "--"]
+        decoded = bwrap.parse_config({"options": options, "command": command})
+        first[1] = "changed"
+        options.clear()
+        command.clear()
+        self.assertEqual(decoded, {
+            "options": [{"setenv": ["NAME", "first"]}, {"setenv": ["NAME", "second"]}],
+            "command": ["/bin/sh", "with a space", "--"],
+        })
+        self.assertEqual(bwrap.parse_config({}), {"options": []})
+        with self.assertRaisesRegex(ValueError, "requires command"):
+            bwrap.spawn_config({"options": []})
+
+    def test_parse_config_does_not_consume_a_caller_descriptor(self):
+        with tempfile.TemporaryFile(dir="/var/tmp") as payload:
+            payload.write(b"unread test data")
+            payload.flush()
+            payload.seek(2)
+            fd = payload.fileno()
+            identity = os.fstat(fd)
+            config = {"options": [{"file": [str(fd), "/destination"]}]}
+            self.assertEqual(bwrap.parse_config(config), config)
+            self.assertEqual(os.fstat(fd), identity)
+            self.assertEqual(os.lseek(fd, 0, os.SEEK_CUR), 2)
+
+    def test_decoded_config_preserves_operation_and_argument_order(self):
+        with tempfile.TemporaryDirectory(dir="/var/tmp") as output:
+            options = [{"ro-bind-try": [path, path]}
+                       for path in ("/usr", "/bin", "/lib", "/lib64")]
+            options += [{"bind": [output, "/out"]},
+                        {"setenv": ["VALUE", "first"]},
+                        {"setenv": ["VALUE", "second"]}]
+            sandbox = bwrap.spawn_config({
+                "options": options,
+                "command": ["/bin/sh", "-c", 'printf "%s\\n" "$VALUE" "$1" "$2" > /out/result',
+                            "sh", "with a space", "--"],
+            })
+            self.assertEqual(sandbox.wait(timeout=10), 0)
+            with open(os.path.join(output, "result")) as result:
+                self.assertEqual(result.read(), "second\nwith a space\n--\n")
+
+    def test_yaml_and_cli_produce_the_same_result(self):
+        executable = os.environ["BWRAP"]
+        with tempfile.TemporaryDirectory(dir="/var/tmp") as work:
+            config = os.path.join(work, "sandbox.yml")
+            bindings = ("/usr", "/bin", "/lib", "/lib64")
+            argv = []
+            with open(config, "w") as stream:
+                stream.write("options:\n")
+                for path in bindings:
+                    stream.write(f"  - ro-bind-try: [{path}, {path}]\n")
+                    argv += ["--ro-bind-try", path, path]
+                stream.write('  - setenv: [VALUE, first]\n  - setenv: [VALUE, second]\n'
+                             'command: [/bin/sh, -c, \'printf "%s\\n" "$VALUE" "$1"\', sh, \'with a space\']\n')
+            argv += ["--setenv", "VALUE", "first", "--setenv", "VALUE", "second",
+                     "--", "/bin/sh", "-c", 'printf "%s\\n" "$VALUE" "$1"',
+                     "sh", "with a space"]
+            for args in ([config], argv):
+                result = subprocess.run([executable, *args], capture_output=True,
+                                        text=True, check=True, timeout=10)
+                self.assertEqual(result.stdout, "second\nwith a space\n")
+
+    def test_invalid_yaml_is_rejected_before_start(self):
+        command = 'command: [/bin/sh, -c, "echo command-started"]\n'
+        bindings = ''.join(f'  - ro-bind-try: [{path}, {path}]\n'
+                           for path in ("/usr", "/bin", "/lib", "/lib64"))
+        base = 'options:\n' + bindings
+        documents = [
+            (base + command * 2, "duplicate 'command' key"),
+            (base + command + '---\n' + command, 'exactly one YAML document'),
+            (base + command.replace('command: [', 'command: &cmd ['),
+             'aliases, anchors and explicit tags'),
+            (base + '  - dev: [/dev, extra]\n' + command, '--dev has 1 extra argument'),
+            (base + '  - setenv: [KEY]\n  - proc: [/proc]\n' + command,
+             '--setenv takes two arguments'),
+            (base + '  - args: ["0"]\n' + command, 'Configuration does not support --args'),
+        ]
+        with tempfile.TemporaryDirectory(dir="/var/tmp") as work:
+            config = os.path.join(work, "sandbox.yml")
+            for document, diagnostic in documents:
+                with self.subTest(document=document):
+                    with open(config, "w") as stream:
+                        stream.write(document)
+                    result = subprocess.run([os.environ["BWRAP"], config],
+                                            capture_output=True, text=True, timeout=10)
+                    self.assertNotEqual(result.returncode, 0)
+                    self.assertIn(config, result.stderr)
+                    self.assertIn(diagnostic, result.stderr)
+                    self.assertEqual(result.stdout, "")
+
+    def test_invalid_config_reports_the_specific_error(self):
+        command = ["/bin/true"]
+        configs = [
+            ([], TypeError, "configuration must be a mapping"),
+            ({"command": command, "options": [["dev", "/dev"]]}, TypeError,
+             "each configuration option must be a mapping"),
+            ({"command": []}, ValueError, "requires a non-empty command"),
+            ({"command": command, "unknown": []}, ValueError, "unknown or duplicate configuration key"),
+            ({"command": command, "options": [{"dev": ["/dev", "extra"]}]}, ValueError,
+             "--dev has 1 extra argument"),
+            ({"command": command, "options": [{"setenv": ["KEY"]}, {"proc": ["/proc"]}]},
+             ValueError, "--setenv takes two arguments"),
+            ({"command": command, "options": [{"perms": ["0700"]}]}, ValueError,
+             "--perms must be followed"),
+            ({"command": command, "options": [{"args": ["0"]}]}, ValueError,
+             "Configuration does not support --args"),
+        ]
+        for config, exception, diagnostic in configs:
+            with self.subTest(config=config), self.assertRaisesRegex(exception, diagnostic):
+                bwrap.spawn_config(config)
 
 
 if __name__ == "__main__":

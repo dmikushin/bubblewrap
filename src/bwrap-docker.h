@@ -47,4 +47,18 @@ int bwrap_docker_apply_image_env (const char     *reference,
                                   bwrap_options  *opts,
                                   char          **error);
 
+typedef struct
+{
+  char *image;
+  char *writable;
+} BwrapDockerOptions;
+
+int bwrap_docker_option (const char *option, const char *const *args,
+                         int n_args, int *consumed, void *user_data,
+                         char **error);
+/* Returns 0 on success, -1 for invalid options, -2 for runtime failures. */
+int bwrap_docker_options_apply (BwrapDockerOptions *docker, bwrap_options *opts,
+                                char **error);
+void bwrap_docker_options_clear (BwrapDockerOptions *docker);
+
 #endif /* BWRAP_DOCKER_H */

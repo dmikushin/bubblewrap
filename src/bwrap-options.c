@@ -1212,6 +1212,7 @@ static int parse_args_recurse (bwrap_options  *opts,
                                int            *argcp,
                                const char  ***argvp,
                                bool            in_file,
+                               bool            single_option,
                                int            *total_parsed_argc_p,
                                char          **error);
 
@@ -1267,7 +1268,7 @@ bwrap_options_parse_args_fd (bwrap_options *opts,
     }
 
   data_argv_copy = data_argv; /* Don't change data_argv, we need to free it */
-  return parse_args_recurse (opts, &data_argc, &data_argv_copy, TRUE,
+  return parse_args_recurse (opts, &data_argc, &data_argv_copy, TRUE, FALSE,
                              &total_parsed_argc, error);
 }
 
@@ -1276,9 +1277,12 @@ parse_args_recurse (bwrap_options  *opts,
                     int            *argcp,
                     const char  ***argvp,
                     bool            in_file,
+                    bool            single_option,
                     int            *total_parsed_argc_p,
                     char          **error)
 {
+  /* A NULL options object checks syntax without applying anything. */
+  const bool apply = opts != NULL;
   int argc = *argcp;
   const char **argv = *argvp;
 
@@ -1291,6 +1295,11 @@ parse_args_recurse (bwrap_options  *opts,
       int the_fd;
       long the_id;
       unsigned long perms;
+
+      if (!apply && (strcmp (arg, "--args") == 0 ||
+                     strcmp (arg, "--help") == 0 ||
+                     strcmp (arg, "--version") == 0))
+        return set_error (error, "Configuration does not support %s", arg);
 
       if (strcmp (arg, "--help") == 0)
         {
@@ -1317,7 +1326,7 @@ parse_args_recurse (bwrap_options  *opts,
           if (parse_fd (argv[1], &the_fd, error) != 0)
             return -1;
 
-          if (bwrap_options_parse_args_fd (opts, the_fd, error) != 0)
+          if (apply && bwrap_options_parse_args_fd (opts, the_fd, error) != 0)
             return -1;
 
           argv += 1;
@@ -1325,54 +1334,54 @@ parse_args_recurse (bwrap_options  *opts,
         }
       else if (strcmp (arg, "--unshare-all") == 0)
         {
-          if (bwrap_options_unshare (opts, BWRAP_UNSHARE_ALL, error) != 0)
+          if (apply && bwrap_options_unshare (opts, BWRAP_UNSHARE_ALL, error) != 0)
             return -1;
         }
       /* Begin here the older individual --unshare variants */
       else if (strcmp (arg, "--unshare-user") == 0)
         {
-          if (bwrap_options_unshare (opts, BWRAP_UNSHARE_USER, error) != 0)
+          if (apply && bwrap_options_unshare (opts, BWRAP_UNSHARE_USER, error) != 0)
             return -1;
         }
       else if (strcmp (arg, "--unshare-user-try") == 0)
         {
-          if (bwrap_options_unshare (opts, BWRAP_UNSHARE_USER_TRY, error) != 0)
+          if (apply && bwrap_options_unshare (opts, BWRAP_UNSHARE_USER_TRY, error) != 0)
             return -1;
         }
       else if (strcmp (arg, "--unshare-ipc") == 0)
         {
-          if (bwrap_options_unshare (opts, BWRAP_UNSHARE_IPC, error) != 0)
+          if (apply && bwrap_options_unshare (opts, BWRAP_UNSHARE_IPC, error) != 0)
             return -1;
         }
       else if (strcmp (arg, "--unshare-pid") == 0)
         {
-          if (bwrap_options_unshare (opts, BWRAP_UNSHARE_PID, error) != 0)
+          if (apply && bwrap_options_unshare (opts, BWRAP_UNSHARE_PID, error) != 0)
             return -1;
         }
       else if (strcmp (arg, "--unshare-net") == 0)
         {
-          if (bwrap_options_unshare (opts, BWRAP_UNSHARE_NET, error) != 0)
+          if (apply && bwrap_options_unshare (opts, BWRAP_UNSHARE_NET, error) != 0)
             return -1;
         }
       else if (strcmp (arg, "--unshare-uts") == 0)
         {
-          if (bwrap_options_unshare (opts, BWRAP_UNSHARE_UTS, error) != 0)
+          if (apply && bwrap_options_unshare (opts, BWRAP_UNSHARE_UTS, error) != 0)
             return -1;
         }
       else if (strcmp (arg, "--unshare-cgroup") == 0)
         {
-          if (bwrap_options_unshare (opts, BWRAP_UNSHARE_CGROUP, error) != 0)
+          if (apply && bwrap_options_unshare (opts, BWRAP_UNSHARE_CGROUP, error) != 0)
             return -1;
         }
       else if (strcmp (arg, "--unshare-cgroup-try") == 0)
         {
-          if (bwrap_options_unshare (opts, BWRAP_UNSHARE_CGROUP_TRY, error) != 0)
+          if (apply && bwrap_options_unshare (opts, BWRAP_UNSHARE_CGROUP_TRY, error) != 0)
             return -1;
         }
       /* Begin here the newer --share variants */
       else if (strcmp (arg, "--share-net") == 0)
         {
-          if (bwrap_options_unshare (opts, BWRAP_SHARE_NET, error) != 0)
+          if (apply && bwrap_options_unshare (opts, BWRAP_SHARE_NET, error) != 0)
             return -1;
         }
       /* End --share variants, other arguments begin */
@@ -1381,7 +1390,7 @@ parse_args_recurse (bwrap_options  *opts,
           if (argc < 2)
             return set_error (error, "--chdir takes one argument");
 
-          if (bwrap_options_set_chdir (opts, argv[1], error) != 0)
+          if (apply && bwrap_options_set_chdir (opts, argv[1], error) != 0)
             return -1;
 
           argv++;
@@ -1389,12 +1398,12 @@ parse_args_recurse (bwrap_options  *opts,
         }
       else if (strcmp (arg, "--disable-userns") == 0)
         {
-          if (bwrap_options_disable_userns (opts, error) != 0)
+          if (apply && bwrap_options_disable_userns (opts, error) != 0)
             return -1;
         }
       else if (strcmp (arg, "--assert-userns-disabled") == 0)
         {
-          if (bwrap_options_assert_userns_disabled (opts, error) != 0)
+          if (apply && bwrap_options_assert_userns_disabled (opts, error) != 0)
             return -1;
         }
       else if (strcmp (arg, "--remount-ro") == 0)
@@ -1402,7 +1411,7 @@ parse_args_recurse (bwrap_options  *opts,
           if (argc < 2)
             return set_error (error, "--remount-ro takes one argument");
 
-          if (bwrap_options_remount_ro (opts, argv[1], error) != 0)
+          if (apply && bwrap_options_remount_ro (opts, argv[1], error) != 0)
             return -1;
 
           argv++;
@@ -1414,7 +1423,7 @@ parse_args_recurse (bwrap_options  *opts,
           if (argc < 3)
             return set_error (error, "%s takes two arguments", arg);
 
-          if (bwrap_options_bind (opts, argv[1], argv[2],
+          if (apply && bwrap_options_bind (opts, argv[1], argv[2],
                                   strcmp (arg, "--bind-try") == 0, error) != 0)
             return -1;
 
@@ -1427,7 +1436,7 @@ parse_args_recurse (bwrap_options  *opts,
           if (argc < 3)
             return set_error (error, "%s takes two arguments", arg);
 
-          if (bwrap_options_ro_bind (opts, argv[1], argv[2],
+          if (apply && bwrap_options_ro_bind (opts, argv[1], argv[2],
                                      strcmp (arg, "--ro-bind-try") == 0, error) != 0)
             return -1;
 
@@ -1440,7 +1449,7 @@ parse_args_recurse (bwrap_options  *opts,
           if (argc < 3)
             return set_error (error, "%s takes two arguments", arg);
 
-          if (bwrap_options_dev_bind (opts, argv[1], argv[2],
+          if (apply && bwrap_options_dev_bind (opts, argv[1], argv[2],
                                       strcmp (arg, "--dev-bind-try") == 0, error) != 0)
             return -1;
 
@@ -1452,7 +1461,7 @@ parse_args_recurse (bwrap_options  *opts,
           if (argc < 2)
             return set_error (error, "--proc takes an argument");
 
-          if (bwrap_options_proc (opts, argv[1], error) != 0)
+          if (apply && bwrap_options_proc (opts, argv[1], error) != 0)
             return -1;
 
           argv += 1;
@@ -1463,7 +1472,7 @@ parse_args_recurse (bwrap_options  *opts,
           if (argc < 2)
             return set_error (error, "--exec-label takes an argument");
 
-          if (bwrap_options_set_exec_label (opts, argv[1], error) != 0)
+          if (apply && bwrap_options_set_exec_label (opts, argv[1], error) != 0)
             return -1;
 
           argv += 1;
@@ -1474,7 +1483,7 @@ parse_args_recurse (bwrap_options  *opts,
           if (argc < 2)
             return set_error (error, "--file-label takes an argument");
 
-          if (bwrap_options_set_file_label (opts, argv[1], error) != 0)
+          if (apply && bwrap_options_set_file_label (opts, argv[1], error) != 0)
             return -1;
 
           argv += 1;
@@ -1485,7 +1494,7 @@ parse_args_recurse (bwrap_options  *opts,
           if (argc < 2)
             return set_error (error, "--dev takes an argument");
 
-          if (bwrap_options_dev (opts, argv[1], error) != 0)
+          if (apply && bwrap_options_dev (opts, argv[1], error) != 0)
             return -1;
 
           argv += 1;
@@ -1496,7 +1505,7 @@ parse_args_recurse (bwrap_options  *opts,
           if (argc < 2)
             return set_error (error, "--tmpfs takes an argument");
 
-          if (bwrap_options_tmpfs (opts, argv[1], error) != 0)
+          if (apply && bwrap_options_tmpfs (opts, argv[1], error) != 0)
             return -1;
 
           argv += 1;
@@ -1507,7 +1516,7 @@ parse_args_recurse (bwrap_options  *opts,
           if (argc < 2)
             return set_error (error, "--mqueue takes an argument");
 
-          if (bwrap_options_mqueue (opts, argv[1], error) != 0)
+          if (apply && bwrap_options_mqueue (opts, argv[1], error) != 0)
             return -1;
 
           argv += 1;
@@ -1518,7 +1527,7 @@ parse_args_recurse (bwrap_options  *opts,
           if (argc < 2)
             return set_error (error, "--dir takes an argument");
 
-          if (bwrap_options_dir (opts, argv[1], error) != 0)
+          if (apply && bwrap_options_dir (opts, argv[1], error) != 0)
             return -1;
 
           argv += 1;
@@ -1532,7 +1541,7 @@ parse_args_recurse (bwrap_options  *opts,
           if (parse_fd (argv[1], &the_fd, error) != 0)
             return -1;
 
-          if (bwrap_options_file (opts, the_fd, argv[2], error) != 0)
+          if (apply && bwrap_options_file (opts, the_fd, argv[2], error) != 0)
             return -1;
 
           argv += 2;
@@ -1546,7 +1555,7 @@ parse_args_recurse (bwrap_options  *opts,
           if (parse_fd (argv[1], &the_fd, error) != 0)
             return -1;
 
-          if (bwrap_options_bind_data (opts, the_fd, argv[2], error) != 0)
+          if (apply && bwrap_options_bind_data (opts, the_fd, argv[2], error) != 0)
             return -1;
 
           argv += 2;
@@ -1560,7 +1569,7 @@ parse_args_recurse (bwrap_options  *opts,
           if (parse_fd (argv[1], &the_fd, error) != 0)
             return -1;
 
-          if (bwrap_options_ro_bind_data (opts, the_fd, argv[2], error) != 0)
+          if (apply && bwrap_options_ro_bind_data (opts, the_fd, argv[2], error) != 0)
             return -1;
 
           argv += 2;
@@ -1571,7 +1580,7 @@ parse_args_recurse (bwrap_options  *opts,
           if (argc < 3)
             return set_error (error, "--symlink takes two arguments");
 
-          if (bwrap_options_symlink (opts, argv[1], argv[2], error) != 0)
+          if (apply && bwrap_options_symlink (opts, argv[1], argv[2], error) != 0)
             return -1;
 
           argv += 2;
@@ -1582,7 +1591,7 @@ parse_args_recurse (bwrap_options  *opts,
           if (argc < 2)
             return set_error (error, "--lock-file takes an argument");
 
-          if (bwrap_options_lock_file (opts, argv[1], error) != 0)
+          if (apply && bwrap_options_lock_file (opts, argv[1], error) != 0)
             return -1;
 
           argv += 1;
@@ -1596,7 +1605,7 @@ parse_args_recurse (bwrap_options  *opts,
           if (parse_fd (argv[1], &the_fd, error) != 0)
             return -1;
 
-          if (bwrap_options_set_sync_fd (opts, the_fd, error) != 0)
+          if (apply && bwrap_options_set_sync_fd (opts, the_fd, error) != 0)
             return -1;
 
           argv += 1;
@@ -1610,7 +1619,7 @@ parse_args_recurse (bwrap_options  *opts,
           if (parse_fd (argv[1], &the_fd, error) != 0)
             return -1;
 
-          if (bwrap_options_set_block_fd (opts, the_fd, error) != 0)
+          if (apply && bwrap_options_set_block_fd (opts, the_fd, error) != 0)
             return -1;
 
           argv += 1;
@@ -1624,7 +1633,7 @@ parse_args_recurse (bwrap_options  *opts,
           if (parse_fd (argv[1], &the_fd, error) != 0)
             return -1;
 
-          if (bwrap_options_set_userns_block_fd (opts, the_fd, error) != 0)
+          if (apply && bwrap_options_set_userns_block_fd (opts, the_fd, error) != 0)
             return -1;
 
           argv += 1;
@@ -1638,7 +1647,7 @@ parse_args_recurse (bwrap_options  *opts,
           if (parse_fd (argv[1], &the_fd, error) != 0)
             return -1;
 
-          if (bwrap_options_set_info_fd (opts, the_fd, error) != 0)
+          if (apply && bwrap_options_set_info_fd (opts, the_fd, error) != 0)
             return -1;
 
           argv += 1;
@@ -1652,7 +1661,7 @@ parse_args_recurse (bwrap_options  *opts,
           if (parse_fd (argv[1], &the_fd, error) != 0)
             return -1;
 
-          if (bwrap_options_set_json_status_fd (opts, the_fd, error) != 0)
+          if (apply && bwrap_options_set_json_status_fd (opts, the_fd, error) != 0)
             return -1;
 
           argv += 1;
@@ -1666,7 +1675,7 @@ parse_args_recurse (bwrap_options  *opts,
           if (parse_fd (argv[1], &the_fd, error) != 0)
             return -1;
 
-          if (bwrap_options_seccomp_fd (opts, the_fd, error) != 0)
+          if (apply && bwrap_options_seccomp_fd (opts, the_fd, error) != 0)
             return -1;
 
           argv += 1;
@@ -1680,7 +1689,7 @@ parse_args_recurse (bwrap_options  *opts,
           if (parse_fd (argv[1], &the_fd, error) != 0)
             return -1;
 
-          if (bwrap_options_add_seccomp_fd (opts, the_fd, error) != 0)
+          if (apply && bwrap_options_add_seccomp_fd (opts, the_fd, error) != 0)
             return -1;
 
           argv += 1;
@@ -1694,7 +1703,7 @@ parse_args_recurse (bwrap_options  *opts,
           if (parse_fd (argv[1], &the_fd, error) != 0)
             return -1;
 
-          if (bwrap_options_set_userns_fd (opts, the_fd, error) != 0)
+          if (apply && bwrap_options_set_userns_fd (opts, the_fd, error) != 0)
             return -1;
 
           argv += 1;
@@ -1708,7 +1717,7 @@ parse_args_recurse (bwrap_options  *opts,
           if (parse_fd (argv[1], &the_fd, error) != 0)
             return -1;
 
-          if (bwrap_options_set_userns2_fd (opts, the_fd, error) != 0)
+          if (apply && bwrap_options_set_userns2_fd (opts, the_fd, error) != 0)
             return -1;
 
           argv += 1;
@@ -1722,7 +1731,7 @@ parse_args_recurse (bwrap_options  *opts,
           if (parse_fd (argv[1], &the_fd, error) != 0)
             return -1;
 
-          if (bwrap_options_set_pidns_fd (opts, the_fd, error) != 0)
+          if (apply && bwrap_options_set_pidns_fd (opts, the_fd, error) != 0)
             return -1;
 
           argv += 1;
@@ -1730,7 +1739,7 @@ parse_args_recurse (bwrap_options  *opts,
         }
       else if (strcmp (arg, "--clearenv") == 0)
         {
-          if (bwrap_options_clearenv (opts, error) != 0)
+          if (apply && bwrap_options_clearenv (opts, error) != 0)
             return -1;
         }
       else if (strcmp (arg, "--setenv") == 0)
@@ -1738,7 +1747,7 @@ parse_args_recurse (bwrap_options  *opts,
           if (argc < 3)
             return set_error (error, "--setenv takes two arguments");
 
-          if (bwrap_options_setenv (opts, argv[1], argv[2], error) != 0)
+          if (apply && bwrap_options_setenv (opts, argv[1], argv[2], error) != 0)
             return -1;
 
           argv += 2;
@@ -1749,7 +1758,7 @@ parse_args_recurse (bwrap_options  *opts,
           if (argc < 2)
             return set_error (error, "--unsetenv takes an argument");
 
-          if (bwrap_options_unsetenv (opts, argv[1], error) != 0)
+          if (apply && bwrap_options_unsetenv (opts, argv[1], error) != 0)
             return -1;
 
           argv += 1;
@@ -1763,7 +1772,7 @@ parse_args_recurse (bwrap_options  *opts,
           if (parse_id (argv[1], "uid", &the_id, error) != 0)
             return -1;
 
-          if (bwrap_options_set_uid (opts, (uid_t) the_id, error) != 0)
+          if (apply && bwrap_options_set_uid (opts, (uid_t) the_id, error) != 0)
             return -1;
 
           argv += 1;
@@ -1777,7 +1786,7 @@ parse_args_recurse (bwrap_options  *opts,
           if (parse_id (argv[1], "gid", &the_id, error) != 0)
             return -1;
 
-          if (bwrap_options_set_gid (opts, (gid_t) the_id, error) != 0)
+          if (apply && bwrap_options_set_gid (opts, (gid_t) the_id, error) != 0)
             return -1;
 
           argv += 1;
@@ -1788,7 +1797,7 @@ parse_args_recurse (bwrap_options  *opts,
           if (argc < 2)
             return set_error (error, "--hostname takes an argument");
 
-          if (bwrap_options_set_hostname (opts, argv[1], error) != 0)
+          if (apply && bwrap_options_set_hostname (opts, argv[1], error) != 0)
             return -1;
 
           argv += 1;
@@ -1796,17 +1805,17 @@ parse_args_recurse (bwrap_options  *opts,
         }
       else if (strcmp (arg, "--new-session") == 0)
         {
-          if (bwrap_options_new_session (opts, error) != 0)
+          if (apply && bwrap_options_new_session (opts, error) != 0)
             return -1;
         }
       else if (strcmp (arg, "--die-with-parent") == 0)
         {
-          if (bwrap_options_die_with_parent (opts, error) != 0)
+          if (apply && bwrap_options_die_with_parent (opts, error) != 0)
             return -1;
         }
       else if (strcmp (arg, "--as-pid-1") == 0)
         {
-          if (bwrap_options_as_pid_1 (opts, error) != 0)
+          if (apply && bwrap_options_as_pid_1 (opts, error) != 0)
             return -1;
         }
       else if (strcmp (arg, "--cap-add") == 0)
@@ -1814,7 +1823,7 @@ parse_args_recurse (bwrap_options  *opts,
           if (argc < 2)
             return set_error (error, "--cap-add takes an argument");
 
-          if (bwrap_options_cap_add (opts, argv[1], error) != 0)
+          if (apply && bwrap_options_cap_add (opts, argv[1], error) != 0)
             return -1;
 
           argv += 1;
@@ -1825,7 +1834,7 @@ parse_args_recurse (bwrap_options  *opts,
           if (argc < 2)
             return set_error (error, "--cap-drop takes an argument");
 
-          if (bwrap_options_cap_drop (opts, argv[1], error) != 0)
+          if (apply && bwrap_options_cap_drop (opts, argv[1], error) != 0)
             return -1;
 
           argv += 1;
@@ -1836,13 +1845,13 @@ parse_args_recurse (bwrap_options  *opts,
           if (argc < 2)
             return set_error (error, "--perms takes an argument");
 
-          if (next_perms_check_twice (opts, error) != 0)
+          if (apply && next_perms_check_twice (opts, error) != 0)
             return -1;
 
           if (parse_octal (argv[1], "--perms", &perms, error) != 0)
             return -1;
 
-          if (next_perms_apply (opts, perms, error) != 0)
+          if (apply && next_perms_apply (opts, perms, error) != 0)
             return -1;
 
           argv += 1;
@@ -1870,7 +1879,7 @@ parse_args_recurse (bwrap_options  *opts,
               || size == 0)
             return set_error (error, "--size takes a non-zero number of bytes");
 
-          if (bwrap_options_next_size (opts, (size_t) size, error) != 0)
+          if (apply && bwrap_options_next_size (opts, (size_t) size, error) != 0)
             return -1;
 
           argv += 1;
@@ -1884,7 +1893,7 @@ parse_args_recurse (bwrap_options  *opts,
           if (parse_octal (argv[1], "--chmod", &perms, error) != 0)
             return -1;
 
-          if (bwrap_options_chmod (opts, (unsigned) perms, argv[2], error) != 0)
+          if (apply && bwrap_options_chmod (opts, (unsigned) perms, argv[2], error) != 0)
             return -1;
 
           argv += 2;
@@ -1898,6 +1907,9 @@ parse_args_recurse (bwrap_options  *opts,
         }
       else if (*arg == '-')
         {
+          if (!apply)
+            return 1; /* Frontends may recognize additional options. */
+
           if (opts->unknown_option_handler != NULL)
             {
               int consumed = 0;
@@ -1933,15 +1945,17 @@ parse_args_recurse (bwrap_options  *opts,
       /* If --perms was set for the current action but the current action
        * didn't consume the setting, apparently --perms wasn't suitable for
        * this action. */
-      if (!is_modifier_option (arg) && opts->next_perms >= 0)
+      if (apply && !is_modifier_option (arg) && opts->next_perms >= 0)
         return set_error (error, "--perms must be followed by an option that creates a file");
 
       /* Similarly for --size. */
-      if (!is_modifier_option (arg) && opts->next_size_arg != 0)
+      if (apply && !is_modifier_option (arg) && opts->next_size_arg != 0)
         return set_error (error, "--size must be followed by --tmpfs");
 
       argv++;
       argc--;
+      if (single_option)
+        break;
     }
 
   *argcp = argc;
@@ -1958,13 +1972,113 @@ bwrap_options_parse_argv (bwrap_options    *opts,
   int total_parsed_argc = argc;
   const char **argvp = (const char **) argv;
 
-  if (parse_args_recurse (opts, &argc, &argvp, FALSE, &total_parsed_argc, error) != 0)
+  if (parse_args_recurse (opts, &argc, &argvp, FALSE, FALSE,
+                          &total_parsed_argc, error) != 0)
     return -1;
 
   if (opts->help_requested || opts->version_requested)
     return 0;
 
   return bwrap_options_set_command (opts, argc, (const char *const *) argvp, error);
+}
+
+static int
+config_option (bwrap_options    *opts,
+               const char       *name,
+               int               argc,
+               const char *const argv[],
+               char            **error)
+{
+  cleanup_free char *option = NULL;
+  cleanup_free const char **tokens = NULL;
+  const char **cursor;
+  int remaining;
+  int total;
+  int status;
+  int i;
+
+  if (name == NULL || name[0] == '\0' || name[0] == '-' || strchr (name, '=') != NULL)
+    return set_error (error, "Invalid configuration option name (expected a name without -- or =)");
+
+  if (strcmp (name, "args") == 0 || strcmp (name, "help") == 0 || strcmp (name, "version") == 0)
+    return set_error (error, "Configuration does not support --%s", name);
+
+  if (argc < 0 || argc >= MAX_ARGS || (argc > 0 && argv == NULL))
+    return set_error (error, "Invalid argument count for configuration option --%s", name);
+
+  for (i = 0; i < argc; i++)
+    if (argv[i] == NULL)
+      return set_error (error, "Configuration option --%s has a missing argument", name);
+
+  option = xasprintf ("--%s", name);
+  tokens = xcalloc (sizeof (*tokens) * (argc + 2));
+  tokens[0] = option;
+  for (i = 0; i < argc; i++)
+    tokens[i + 1] = argv[i];
+
+  remaining = total = argc + 1;
+  cursor = tokens;
+  status = parse_args_recurse (opts, &remaining, &cursor, FALSE, TRUE, &total, error);
+  if (status != 0)
+    return status;
+  if (remaining != 0)
+    return set_error (error, "Configuration option --%s has %d extra argument(s)", name, remaining);
+
+  return 0;
+}
+
+int
+bwrap_options_apply_config_option (bwrap_options    *opts,
+                                   const char       *name,
+                                   int               argc,
+                                   const char *const argv[],
+                                   char            **error)
+{
+  return config_option (opts, name, argc, argv, error);
+}
+
+int
+bwrap_config_validate_option (const char       *name,
+                              int               argc,
+                              const char *const argv[],
+                              char            **error)
+{
+  return config_option (NULL, name, argc, argv, error);
+}
+
+int
+bwrap_config_validate_command (int               argc,
+                               const char *const argv[],
+                               char            **error)
+{
+  int i;
+
+  if (argc <= 0 || argv == NULL || argv[0] == NULL || argv[0][0] == '\0')
+    return set_error (error, "Configuration requires a non-empty command");
+  if (argc > MAX_ARGS)
+    return set_error (error, "Exceeded maximum number of arguments %u", MAX_ARGS);
+  for (i = 1; i < argc; i++)
+    if (argv[i] == NULL)
+      return set_error (error, "Configuration command has a missing argument");
+
+  return 0;
+}
+
+int
+bwrap_options_finish_config (bwrap_options    *opts,
+                             int               argc,
+                             const char *const argv[],
+                             char            **error)
+{
+  if (opts->next_perms >= 0)
+    return set_error (error, "--perms must be followed by an option that creates a file");
+  if (opts->next_size_arg != 0)
+    return set_error (error, "--size must be followed by --tmpfs");
+
+  if (bwrap_config_validate_command (argc, argv, error) != 0)
+    return -1;
+
+  return bwrap_options_set_command (opts, argc, argv, error);
 }
 
 int

@@ -104,6 +104,33 @@ BWRAP_API int bwrap_options_set_command (bwrap_options    *opts,
                                const char *const argv[],
                                char            **error);
 
+/* Apply one structured option record using the CLI parser. The name is
+ * the long option without its leading --, and argv contains only that
+ * record's arguments. Apply records in order and then finish with the
+ * separate command vector. Discard opts after an error: the parser can
+ * change options before reporting a failure. */
+BWRAP_API int bwrap_options_apply_config_option (bwrap_options    *opts,
+                                               const char       *name,
+                                               int               argc,
+                                               const char *const argv[],
+                                               char            **error);
+BWRAP_API int bwrap_options_finish_config (bwrap_options    *opts,
+                                         int               argc,
+                                         const char *const argv[],
+                                         char            **error);
+
+/* Validate configuration syntax without applying operations or accessing
+ * resources. The option validator returns 1 for an unknown option name so
+ * a frontend can check its own options. Both return 0 on success and -1
+ * with an error message for invalid syntax. */
+BWRAP_API int bwrap_config_validate_option (const char       *name,
+                                            int               argc,
+                                            const char *const argv[],
+                                            char            **error);
+BWRAP_API int bwrap_config_validate_command (int               argc,
+                                             const char *const argv[],
+                                             char            **error);
+
 /* Called when the parser meets an option it does not know. Return 0 when
  * the option was handled, with *consumed set to the number of arguments
  * that follow it and belong to it; return 1 when the option is not the

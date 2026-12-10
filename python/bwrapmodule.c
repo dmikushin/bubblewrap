@@ -246,6 +246,13 @@ sequence_to_argv (PyObject        *sequence,
     return -1;
 
   n = PySequence_Fast_GET_SIZE (fast);
+  if (n > INT_MAX)
+    {
+      Py_DECREF (fast);
+      PyErr_SetString (PyExc_OverflowError, "too many command or option arguments");
+      return -1;
+    }
+
   items = PySequence_Fast_ITEMS (fast);
 
   argv = PyMem_Calloc ((size_t) n + 1, sizeof (const char *));
@@ -1792,40 +1799,16 @@ default_options (void)
   return result;
 }
 
+/* Takes the options reference, including on failure. */
 static PyObject *
-spawn_with_command (PyObject *command,
-                    PyObject *options)
+spawn_prepared (PyObject *options_obj)
 {
+  OptionsObject *opts = (OptionsObject *) options_obj;
   int liveness_fd;
-  PyObject *options_obj;
-  OptionsObject *opts;
-  PyObject *keep = NULL;
-  const char **argv = NULL;
-  int argc = 0;
   char *error = NULL;
   pid_t pid = -1;
   SandboxObject *sandbox;
   int rc;
-
-  if (options == NULL || options == Py_None)
-    {
-      options_obj = default_options ();
-      if (options_obj == NULL)
-        return NULL;
-    }
-  else
-    {
-      if (!PyObject_TypeCheck (options, &OptionsType))
-        {
-          PyErr_SetString (PyExc_TypeError, "options must be a bwrap.Options instance");
-          return NULL;
-        }
-
-      Py_INCREF (options);
-      options_obj = options;
-    }
-
-  opts = (OptionsObject *) options_obj;
 
   /* Whatever options the caller built, the sandbox gets its own pid
    * namespace and dies with its supervisor: terminate() and kill() signal
@@ -1836,25 +1819,6 @@ spawn_with_command (PyObject *command,
       bwrap_options_die_with_parent (opts->opts, &error) != 0)
     {
       PyObject *exception = raise_lib_error (error, "the sandbox could not be built");
-
-      Py_DECREF (options_obj);
-      return exception;
-    }
-
-  if (sequence_to_argv (command, &argv, &argc, &keep) != 0)
-    {
-      Py_DECREF (options_obj);
-      return NULL;
-    }
-
-  rc = bwrap_options_set_command (opts->opts, argc, argv, &error);
-
-  PyMem_Free (argv);
-  Py_DECREF (keep);
-
-  if (rc != 0)
-    {
-      PyObject *exception = raise_lib_error (error, "the command could not be set");
 
       Py_DECREF (options_obj);
       return exception;
@@ -1912,6 +1876,389 @@ spawn_with_command (PyObject *command,
     }
 
   return (PyObject *) sandbox;
+}
+
+static PyObject *
+spawn_with_command (PyObject *command,
+                    PyObject *options)
+{
+  PyObject *options_obj;
+  PyObject *keep = NULL;
+  const char **argv = NULL;
+  int argc = 0;
+  char *error = NULL;
+  int rc;
+
+  if (options == NULL || options == Py_None)
+    {
+      options_obj = default_options ();
+      if (options_obj == NULL)
+        return NULL;
+    }
+  else
+    {
+      if (!PyObject_TypeCheck (options, &OptionsType))
+        {
+          PyErr_SetString (PyExc_TypeError, "options must be a bwrap.Options instance");
+          return NULL;
+        }
+
+      Py_INCREF (options);
+      options_obj = options;
+    }
+
+  if (sequence_to_argv (command, &argv, &argc, &keep) != 0)
+    {
+      Py_DECREF (options_obj);
+      return NULL;
+    }
+
+  rc = bwrap_options_set_command (((OptionsObject *) options_obj)->opts,
+                                  argc, argv, &error);
+  PyMem_Free (argv);
+  Py_DECREF (keep);
+
+  if (rc != 0)
+    {
+      Py_DECREF (options_obj);
+      return raise_lib_error (error, "the command could not be set");
+    }
+
+  return spawn_prepared (options_obj);
+}
+
+static int
+config_argv (PyObject *value, const char ***argv, int *argc, PyObject **keep)
+{
+  Py_ssize_t i;
+
+  if (!PySequence_Check (value) || PyUnicode_Check (value) ||
+      PyBytes_Check (value) || PyByteArray_Check (value))
+    {
+      PyErr_SetString (PyExc_TypeError, "configuration arguments must be a sequence of strings");
+      return -1;
+    }
+
+  if (sequence_to_argv (value, argv, argc, keep) != 0)
+    return -1;
+
+  for (i = 0; i < *argc; i++)
+    {
+      Py_ssize_t length;
+
+      PyUnicode_AsUTF8AndSize (PySequence_Fast_GET_ITEM (*keep, i), &length);
+      if (memchr ((*argv)[i], '\0', (size_t) length) != NULL)
+        {
+          PyErr_SetString (PyExc_ValueError, "configuration arguments cannot contain NUL bytes");
+          return -1;
+        }
+    }
+
+  return 0;
+}
+
+static PyObject *
+config_mapping_items (PyObject *mapping, const char *message)
+{
+  PyObject *items = PyMapping_Check (mapping) ? PyMapping_Items (mapping) : NULL;
+
+  if (items == NULL && (!PyErr_Occurred () || PyErr_ExceptionMatches (PyExc_AttributeError)))
+    PyErr_SetString (PyExc_TypeError, message);
+
+  return items;
+}
+
+static int
+config_validate_operation (const char *name, int argc, const char *const argv[],
+                           char **error)
+{
+  int status = bwrap_config_validate_option (name, argc, argv, error);
+
+  if (status <= 0)
+    return status;
+
+#ifdef BWRAP_HAVE_DOCKER
+  {
+    BwrapDockerOptions docker = { 0 };
+    cleanup_free char *option = xasprintf ("--%s", name);
+    int consumed = 0;
+
+    status = bwrap_docker_option (option, argv, argc, &consumed, &docker, error);
+    bwrap_docker_options_clear (&docker);
+    if (status == 0 && consumed != argc)
+      {
+        *error = xasprintf ("Configuration option --%s has %d extra argument(s)",
+                            name, argc - consumed);
+        return -1;
+      }
+    if (status <= 0)
+      return status;
+  }
+#endif
+
+  if (asprintf (error, "Unknown option --%s", name) < 0)
+    *error = NULL;
+  return -1;
+}
+
+static PyObject *
+decode_config (PyObject *mapping, bool require_command)
+{
+  PyObject *items = NULL, *options = NULL, *command = NULL;
+  PyObject *entries = NULL, *operation = NULL, *keep = NULL;
+  PyObject *normalized_options = NULL, *normalized_command = NULL;
+  PyObject *result = NULL;
+  const char **argv = NULL;
+  int argc = 0;
+  Py_ssize_t i;
+  char *error = NULL;
+
+  items = config_mapping_items (mapping, "configuration must be a mapping");
+  if (items == NULL)
+    goto out;
+
+  for (i = 0; i < PyList_GET_SIZE (items); i++)
+    {
+      PyObject *pair = PyList_GET_ITEM (items, i);
+      PyObject *key;
+
+      if (!PyTuple_Check (pair) || PyTuple_GET_SIZE (pair) != 2 ||
+          !PyUnicode_Check (key = PyTuple_GET_ITEM (pair, 0)))
+        {
+          PyErr_SetString (PyExc_TypeError, "configuration keys must be strings");
+          goto out;
+        }
+
+      if (PyUnicode_CompareWithASCIIString (key, "options") == 0 && options == NULL)
+        options = PyTuple_GET_ITEM (pair, 1);
+      else if (PyUnicode_CompareWithASCIIString (key, "command") == 0 && command == NULL)
+        command = PyTuple_GET_ITEM (pair, 1);
+      else
+        {
+          PyErr_Format (PyExc_ValueError, "unknown or duplicate configuration key %R", key);
+          goto out;
+        }
+    }
+
+  if (command == NULL && require_command)
+    {
+      PyErr_SetString (PyExc_ValueError, "configuration requires command");
+      goto out;
+    }
+
+  normalized_options = PyList_New (0);
+  if (normalized_options == NULL)
+    goto out;
+
+  if (options != NULL)
+    {
+      if (!PySequence_Check (options) || PyUnicode_Check (options) ||
+          PyBytes_Check (options) || PyByteArray_Check (options))
+        {
+          PyErr_SetString (PyExc_TypeError, "configuration options must be a sequence of mappings");
+          goto out;
+        }
+
+      /* Snapshot the sequence: a custom mapping's items() may mutate it. */
+      entries = PySequence_Tuple (options);
+      if (entries == NULL)
+        goto out;
+
+      for (i = 0; i < PyTuple_GET_SIZE (entries); i++)
+        {
+          PyObject *pair, *key;
+          const char *name;
+          Py_ssize_t length;
+
+          operation = config_mapping_items (PyTuple_GET_ITEM (entries, i),
+                                            "each configuration option must be a mapping");
+          if (operation == NULL)
+            goto out;
+
+          if (PyList_GET_SIZE (operation) != 1)
+            {
+              PyErr_Format (PyExc_ValueError, "options[%zd] must contain one option", i);
+              goto out;
+            }
+
+          pair = PyList_GET_ITEM (operation, 0);
+          if (!PyTuple_Check (pair) || PyTuple_GET_SIZE (pair) != 2 ||
+              !PyUnicode_Check (key = PyTuple_GET_ITEM (pair, 0)))
+            {
+              PyErr_Format (PyExc_TypeError, "options[%zd] must have a string key", i);
+              goto out;
+            }
+
+          name = PyUnicode_AsUTF8AndSize (key, &length);
+          if (name == NULL)
+            goto out;
+          if (memchr (name, '\0', (size_t) length) != NULL)
+            {
+              PyErr_Format (PyExc_ValueError, "options[%zd] name cannot contain NUL bytes", i);
+              goto out;
+            }
+
+          if (config_argv (PyTuple_GET_ITEM (pair, 1), &argv, &argc, &keep) != 0)
+            goto out;
+
+          if (config_validate_operation (name, argc, argv, &error) != 0)
+            {
+              PyErr_Format (PyExc_ValueError, "options[%zd]: %s", i,
+                            error != NULL ? error : "invalid option");
+              goto out;
+            }
+
+          {
+            PyObject *arguments = PySequence_List (keep);
+            PyObject *record;
+            PyObject *normalized_key;
+            int added = -1;
+
+            if (arguments == NULL)
+              goto out;
+            normalized_key = PyUnicode_FromObject (key);
+            record = normalized_key != NULL ? PyDict_New () : NULL;
+            if (record != NULL)
+              added = PyDict_SetItem (record, normalized_key, arguments);
+            Py_XDECREF (normalized_key);
+            Py_DECREF (arguments);
+            if (added == 0)
+              added = PyList_Append (normalized_options, record);
+            Py_XDECREF (record);
+            if (added != 0)
+              goto out;
+          }
+
+          PyMem_Free (argv);
+          argv = NULL;
+          Py_CLEAR (keep);
+          Py_CLEAR (operation);
+        }
+    }
+
+  if (command != NULL)
+    {
+      if (config_argv (command, &argv, &argc, &keep) != 0)
+        goto out;
+      if (bwrap_config_validate_command (argc, argv, &error) != 0)
+        {
+          PyErr_SetString (PyExc_ValueError, error != NULL ? error : "invalid configuration command");
+          goto out;
+        }
+      normalized_command = PySequence_List (keep);
+      if (normalized_command == NULL)
+        goto out;
+    }
+
+  result = PyDict_New ();
+  if (result != NULL &&
+      (PyDict_SetItemString (result, "options", normalized_options) != 0 ||
+       (normalized_command != NULL &&
+        PyDict_SetItemString (result, "command", normalized_command) != 0)))
+    Py_CLEAR (result);
+
+out:
+  free (error);
+  PyMem_Free (argv);
+  Py_XDECREF (keep);
+  Py_XDECREF (operation);
+  Py_XDECREF (entries);
+  Py_XDECREF (items);
+  Py_XDECREF (normalized_options);
+  Py_XDECREF (normalized_command);
+  return result;
+}
+
+static PyObject *
+module_parse_config (PyObject *Py_UNUSED (self), PyObject *mapping)
+{
+  return decode_config (mapping, false);
+}
+
+static PyObject *
+module_spawn_config (PyObject *Py_UNUSED (self), PyObject *mapping)
+{
+  PyObject *decoded = decode_config (mapping, true);
+  PyObject *options_obj, *result = NULL;
+  PyObject *operations;
+  PyObject *keep = NULL;
+  const char **argv = NULL;
+  int argc, rc;
+  Py_ssize_t i;
+  char *error = NULL;
+  bwrap_options *opts;
+#ifdef BWRAP_HAVE_DOCKER
+  BwrapDockerOptions docker = { 0 };
+#endif
+
+  if (decoded == NULL)
+    return NULL;
+
+  opts = bwrap_options_new ();
+#ifdef BWRAP_HAVE_DOCKER
+  bwrap_options_set_unknown_option_handler (opts, bwrap_docker_option, &docker);
+#endif
+  operations = PyDict_GetItemString (decoded, "options");
+  for (i = 0; i < PyList_GET_SIZE (operations); i++)
+    {
+      PyObject *record = PyList_GET_ITEM (operations, i);
+      PyObject *name, *arguments;
+      Py_ssize_t pos = 0;
+
+      PyDict_Next (record, &pos, &name, &arguments);
+      if (sequence_to_argv (arguments, &argv, &argc, &keep) != 0)
+        goto out;
+      rc = bwrap_options_apply_config_option (opts, PyUnicode_AsUTF8 (name),
+                                              argc, argv, &error);
+      if (rc != 0)
+        {
+          PyErr_Format (PyExc_ValueError, "options[%zd]: %s", i,
+                        error != NULL ? error : "invalid option");
+          goto out;
+        }
+      PyMem_Free (argv);
+      argv = NULL;
+      Py_CLEAR (keep);
+    }
+
+  if (sequence_to_argv (PyDict_GetItemString (decoded, "command"), &argv, &argc, &keep) != 0)
+    goto out;
+  if (bwrap_options_finish_config (opts, argc, argv, &error) != 0)
+    {
+      PyErr_SetString (PyExc_ValueError, error != NULL ? error : "invalid configuration command");
+      goto out;
+    }
+
+#ifdef BWRAP_HAVE_DOCKER
+  bwrap_options_set_unknown_option_handler (opts, NULL, NULL);
+  Py_BEGIN_ALLOW_THREADS
+  rc = bwrap_docker_options_apply (&docker, opts, &error);
+  Py_END_ALLOW_THREADS
+  if (rc != 0)
+    {
+      PyErr_SetString (rc == -2 ? PyExc_OSError : PyExc_ValueError,
+                       error != NULL ? error : "Docker configuration failed");
+      goto out;
+    }
+  if (PyErr_CheckSignals () != 0)
+    goto out;
+#endif
+
+  options_obj = Options_from_pointer (opts);
+  opts = NULL;
+  if (options_obj != NULL)
+    result = spawn_prepared (options_obj);
+
+out:
+#ifdef BWRAP_HAVE_DOCKER
+  bwrap_docker_options_clear (&docker);
+#endif
+  free (error);
+  bwrap_options_free (opts);
+  PyMem_Free (argv);
+  Py_XDECREF (keep);
+  Py_DECREF (decoded);
+  return result;
 }
 
 static PyObject *
@@ -3342,6 +3689,13 @@ static PyMethodDef module_methods[] = {
     "return a Sandbox immediately, without waiting for it. The sandbox is taken down\n"
     "when the returned Sandbox object is garbage collected, so keep a reference to\n"
     "it for as long as the sandbox should run." },
+  { "parse_config", module_parse_config, METH_O,
+    "parse_config(mapping, /)\n--\n\nReturn independent ordered options and the command, if supplied.\n"
+    "Validate syntax without applying options or accessing sandbox resources." },
+  { "spawn_config", module_spawn_config, METH_O,
+    "spawn_config(mapping, /)\n--\n\nStart a sandbox from a decoded bwrap configuration.\n"
+    "The mapping has a command vector and optional ordered option mappings.\n"
+    "Return a Sandbox without waiting for the command to exit." },
   { "run_script", (PyCFunction) (void (*) (void)) module_run_script, METH_VARARGS | METH_KEYWORDS,
     "run_script(script, options=None)\n--\n\nStart a background sandbox that runs the script\n"
     "text through /bin/sh -c and return a Sandbox immediately. The sandbox is taken\n"
