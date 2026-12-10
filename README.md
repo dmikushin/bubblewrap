@@ -169,7 +169,10 @@ status = sandbox.wait()
 Pass argument values as strings in a decoded mapping. In a YAML file shared
 with a Python caller, quote values that a YAML decoder might turn into numbers,
 booleans or nulls. The CLI uses libyaml to decode the file; the Python API does
-not require a YAML library.
+not require a YAML library. `spawn_config()` uses the same sandbox options
+as YAML, including `docker-image` and `docker-writable` when Docker support
+is built in. Python also creates a PID namespace and ties the sandbox to its
+supervisor so the returned `Sandbox` can manage its lifetime.
 
 Launchers can call `bwrap.parse_config(mapping)` before deciding what to
 run. It returns a new mapping with ordered `options` and, if supplied,

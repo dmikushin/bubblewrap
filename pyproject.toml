@@ -16,6 +16,7 @@ classifiers = [
 
 [tool.scikit-build]
 wheel.packages = ["python/bwrap"]
+install.components = ["python"]
 cmake.define.BWRAP_PYTHON_MODULE = "ON"
 cmake.define.BWRAP_TESTS = "OFF"
 build.verbose = false

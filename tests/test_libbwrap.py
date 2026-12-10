@@ -14,6 +14,7 @@ import gc
 import os
 import shutil
 import subprocess
+import sys
 import tempfile
 import threading
 import time
@@ -432,7 +433,7 @@ class ConfigSandboxTest(unittest.TestCase):
             with open(os.path.join(output, "result")) as result:
                 self.assertEqual(result.read(), "second\nwith a space\n--\n")
 
-    def test_yaml_and_cli_produce_the_same_result(self):
+    def test_cli_yaml_and_python_produce_the_same_result(self):
         executable = os.environ["BWRAP"]
         with tempfile.TemporaryDirectory(dir="/var/tmp") as work:
             config = os.path.join(work, "sandbox.yml")
@@ -452,6 +453,17 @@ class ConfigSandboxTest(unittest.TestCase):
                 result = subprocess.run([executable, *args], capture_output=True,
                                         text=True, check=True, timeout=10)
                 self.assertEqual(result.stdout, "second\nwith a space\n")
+
+            options = [{"ro-bind-try": [path, path]} for path in bindings]
+            options += [{"setenv": ["VALUE", "first"]},
+                        {"setenv": ["VALUE", "second"]}]
+            result = subprocess.run(
+                [sys.executable, "-c", "import bwrap, sys; "
+                 f"spec = {{'options': {options!r}, 'command': {argv[-5:]!r}}}; "
+                 "sandbox = bwrap.spawn_config(bwrap.parse_config(spec)); "
+                 "sys.exit(sandbox.wait())"],
+                capture_output=True, text=True, check=True, timeout=10)
+            self.assertEqual(result.stdout, "second\nwith a space\n")
 
     def test_invalid_yaml_is_rejected_before_start(self):
         command = 'command: [/bin/sh, -c, "echo command-started"]\n'

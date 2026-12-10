@@ -57,7 +57,7 @@
                            BWRAP_UNSHARE_CGROUP | BWRAP_UNSHARE_CGROUP_TRY | \
                            BWRAP_SHARE_NET | BWRAP_UNSHARE_ALL)
 
-static int
+__attribute__ ((format (printf, 2, 3))) static int
 set_error (char       **error,
            const char  *format,
            ...)

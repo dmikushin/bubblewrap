@@ -66,6 +66,7 @@ if dpkg-vendor --derives-from Debian; then
         ninja-build \
         pkg-config \
         python3 \
+        python3-dev \
         xsltproc \
         ${NULL+}
 

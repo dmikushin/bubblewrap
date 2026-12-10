@@ -356,8 +356,8 @@ if(BWRAP_PYTHON_MODULE AND Python3_Interpreter_FOUND AND Python3_Development.Mod
   if(SKBUILD)
     # A wheel: everything under bwrap/, so that the package finds its
     # programs in its own directory.
-    install(TARGETS bwrap_python LIBRARY DESTINATION bwrap)
-    install(FILES python/bwrap/__init__.py DESTINATION bwrap)
+    install(TARGETS bwrap_python LIBRARY DESTINATION bwrap COMPONENT python)
+    install(FILES python/bwrap/__init__.py DESTINATION bwrap COMPONENT python)
     set(bwrap_helper_destination bwrap/libexec)
   else()
     install(TARGETS bwrap_python
@@ -368,7 +368,7 @@ if(BWRAP_PYTHON_MODULE AND Python3_Interpreter_FOUND AND Python3_Development.Mod
   endif()
   if(TARGET bwrap_docker)
     install(TARGETS bwrap_docker_broker
-      RUNTIME DESTINATION ${bwrap_helper_destination})
+      RUNTIME DESTINATION ${bwrap_helper_destination} COMPONENT python)
     # The resolver is not part of libbwrap and uses the internal helpers of
     # utils.c, which the shared library does not export; compile both into
     # the module.
@@ -382,7 +382,7 @@ if(BWRAP_PYTHON_MODULE AND Python3_Interpreter_FOUND AND Python3_Development.Mod
   if(TARGET bwrap_ssh_init)
     # interactive() disappears from the module when the SSH support is off.
     install(TARGETS bwrap_ssh_init dropbearkey
-      RUNTIME DESTINATION ${bwrap_helper_destination})
+      RUNTIME DESTINATION ${bwrap_helper_destination} COMPONENT python)
     target_compile_definitions(bwrap_python PRIVATE
       BWRAP_HAVE_SSH=1
       BWRAP_SSH_INIT_BUILD_PATH="$<TARGET_FILE:bwrap_ssh_init>"

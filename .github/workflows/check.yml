@@ -8,45 +8,47 @@ on:
     branches:
     - main
 
+permissions:
+  contents: read
+
 jobs:
   check:
     name: Build with CMake and gcc, and test
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     steps:
     - name: Check out
-      uses: actions/checkout@v1
+      uses: actions/checkout@v7
     - name: Install build-dependencies
       run: sudo ./ci/builddeps.sh
     - name: Create logs dir
       run: mkdir test-logs
-    - name: configure
+    - name: Configure
+      run: cmake -S . -B _build -G Ninja -DBWRAP_MAN=ON -DBWRAP_SELINUX=ON
+    - name: Enable user namespaces for sandbox tests
       run: |
-        cmake -S . -B _build -G Ninja \
-          -DBWRAP_MAN=ON \
-          -DBWRAP_SELINUX=ON
-      env:
-        CFLAGS: >-
-          -O2
-          -Wp,-D_FORTIFY_SOURCE=2
-          -fsanitize=address
-          -fsanitize=undefined
+        if ! unshare --user --map-root-user true; then
+          sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+          unshare --user --map-root-user true
+        fi
     - name: build
       run: ninja -C _build -v
-    - name: smoke-test
+    - name: Smoke-test
+      run: ./_build/bwrap examples/config.yml
+    - name: Test
+      run: BWRAP_MUST_WORK=1 ctest --test-dir _build --output-on-failure --parallel 4
+    - name: Test native library with ASan and UBSan
+      env:
+        CFLAGS: -O2 -Wp,-D_FORTIFY_SOURCE=2 -fsanitize=address,undefined
+        ASAN_OPTIONS: detect_leaks=0
       run: |
-        set -x
-        ./_build/bwrap --bind / / --tmpfs /tmp true
-      env:
-        ASAN_OPTIONS: detect_leaks=0
-    - name: test
-      run: BWRAP_MUST_WORK=1 ctest --test-dir _build --output-on-failure
-      env:
-        ASAN_OPTIONS: detect_leaks=0
+        cmake -S . -B _build-sanitized -G Ninja -DBWRAP_MAN=OFF -DBWRAP_SELINUX=ON
+        cmake --build _build-sanitized --target test-utils test-libbwrap
+        ctest --test-dir _build-sanitized --output-on-failure -R '^(test-utils|test-libbwrap)$'
     - name: Collect test logs on failure
       if: failure() || cancelled()
       run: mv _build/Testing/Temporary/LastTest.log test-logs/ || true
     - name: Upload test logs
-      uses: actions/upload-artifact@v1
+      uses: actions/upload-artifact@v7
       if: failure() || cancelled()
       with:
         name: test logs
@@ -54,23 +56,22 @@ jobs:
     - name: install
       run: |
         DESTDIR="$(pwd)/DESTDIR" cmake --install _build
-        ( cd DESTDIR && find -ls )
+        find DESTDIR -ls
 
   clang:
     name: Build with clang and analyze
-    runs-on: ubuntu-latest
-    strategy:
-      fail-fast: false
-      matrix:
-        language:
-          - cpp
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      security-events: write
     steps:
     - name: Initialize CodeQL
-      uses: github/codeql-action/init@v1
+      uses: github/codeql-action/init@v4
       with:
-        languages: ${{ matrix.language }}
+        languages: cpp
+        build-mode: manual
     - name: Check out
-      uses: actions/checkout@v1
+      uses: actions/checkout@v7
     - name: Install build-dependencies
       run: sudo ./ci/builddeps.sh --clang
     - name: configure
@@ -83,4 +84,4 @@ jobs:
     - name: build
       run: ninja -C _build -v
     - name: CodeQL analysis
-      uses: github/codeql-action/analyze@v1
+      uses: github/codeql-action/analyze@v4

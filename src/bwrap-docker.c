@@ -54,7 +54,7 @@
 #define BWRAP_DOCKER_BROKER_INSTALL_PATH ""
 #endif
 
-static int
+__attribute__ ((format (printf, 2, 3))) static int
 set_error (char      **error,
            const char *format,
            ...)
