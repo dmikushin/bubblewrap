@@ -19,11 +19,11 @@ if ! docker image inspect "$IMAGE" >/dev/null 2>&1; then
 fi
 
 echo "== the system of the image, from its layers"
-"$BWRAP" --docker-image "$IMAGE" -- /bin/sh -c 'cat /etc/os-release; id -un'
+"$BWRAP" --from "docker://$IMAGE" -- /bin/sh -c 'cat /etc/os-release; id -un'
 
 echo
 echo "== the host is still reachable through explicit binds"
-"$BWRAP" --docker-image "$IMAGE" \
+"$BWRAP" --from "docker://$IMAGE" \
          --ro-bind /etc/hostname /host-hostname \
          -- /bin/sh -c 'cat /host-hostname'
 
@@ -31,7 +31,7 @@ echo
 echo "== a writable layer that survives the sandbox"
 WORK=${TMPDIR:-/var/tmp}/bwrap-docker-example-$$
 mkdir -p "$WORK"
-"$BWRAP" --docker-image "$IMAGE" --docker-writable "$WORK" \
+"$BWRAP" --from "docker://$IMAGE" --writable "$WORK" \
          -- /bin/sh -c 'date -u > /stamp'
 echo "the sandbox wrote:"
 cat "$WORK/upper/stamp"

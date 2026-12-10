@@ -1,3 +1,4 @@
+from: host
 options:
   - unshare-pid: []
   - ro-bind: [/usr, /usr]

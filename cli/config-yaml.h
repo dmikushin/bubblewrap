@@ -4,6 +4,8 @@
 
 #include "bwrap.h"
 
-int bwrap_parse_yaml_config (bwrap_options *opts, const char *path, char **error);
+/* The caller clears source with bwrap_source_options_clear even on failure. */
+int bwrap_parse_yaml_config (bwrap_options *opts, BwrapSourceOptions *source,
+                             const char *path, char **error);
 
 #endif

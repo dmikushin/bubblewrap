@@ -110,7 +110,11 @@ bwrap examples/config.yml
 ```
 
 The file contains one mapping with a required `command` and an optional
-`options` list. Each option is a one-entry mapping: use the long option name
+`options` list. The optional top-level `from` key selects the filesystem source.
+`from: host` is equivalent to omitting it: Bubblewrap starts with an empty root
+and mounts only the paths you specify. On the command line, this is `--from host`.
+
+Each option is a one-entry mapping: use the long option name
 without `--` as the key, and its arguments as a list (`[]` for a flag).
 Operations are applied in list order, including repeated options. `command`
 is a nonempty argument vector, not a shell expression. Paths resolve relative
@@ -131,7 +135,7 @@ copied:
 
 ```
 docker pull ubuntu:24.04
-bwrap --docker-image ubuntu:24.04 -- /bin/sh -c 'cat /etc/os-release'
+bwrap --from docker://ubuntu:24.04 -- /bin/sh -c 'cat /etc/os-release'
 ```
 
 The image has to be present locally; if it is not, bwrap says so instead of
@@ -140,10 +144,19 @@ user running bwrap must already be able to use (the `docker` group), so
 bwrap itself stays unprivileged.
 
 By default the writable layer lives on a tmpfs and disappears with the
-sandbox. `--docker-writable DIR` keeps it in a directory of the host instead:
+sandbox. `--writable DIR` keeps it in an absolute directory on the host so
+another sandbox can reuse it. This option requires an image source.
 
+```sh
+bwrap --from docker://ubuntu:24.04 --writable /var/tmp/mybox -- /bin/sh
 ```
-bwrap --docker-image ubuntu:24.04 --docker-writable /var/tmp/mybox -- /bin/sh
+
+The same source and writable directory can be set at the top level of a YAML file:
+
+```yaml
+from: docker://ubuntu:24.04
+writable: /var/tmp/mybox
+command: [/bin/sh]
 ```
 
 Everything else works as usual: binds, `--tmpfs`, `--proc`, `--dev` and the
@@ -170,13 +183,15 @@ Pass argument values as strings in a decoded mapping. In a YAML file shared
 with a Python caller, quote values that a YAML decoder might turn into numbers,
 booleans or nulls. The CLI uses libyaml to decode the file; the Python API does
 not require a YAML library. `spawn_config()` uses the same sandbox options
-as YAML, including `docker-image` and `docker-writable` when Docker support
-is built in. Python also creates a PID namespace and ties the sandbox to its
-supervisor so the returned `Sandbox` can manage its lifetime.
+as YAML, including the top-level `from` and `writable` keys.
+`from: docker://REF` requires Docker support. Python also creates a PID
+namespace and ties the sandbox to its supervisor so the returned `Sandbox`
+can manage its lifetime.
 
 Launchers can call `bwrap.parse_config(mapping)` before deciding what to
-run. It returns a new mapping with ordered `options` and, if supplied,
-`command`. It checks syntax and argument counts without applying options,
+run. It returns a new mapping with ordered `options` and preserves any
+explicit `from`, `writable`, and `command` keys. It checks syntax and
+argument counts without applying options,
 accessing paths or file descriptors, contacting Docker, or starting a
 sandbox. A launcher can leave `command` out, authorize the returned
 operations, add its own operations and command, and pass the result to

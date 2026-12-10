@@ -440,7 +440,7 @@ class ConfigSandboxTest(unittest.TestCase):
             bindings = ("/usr", "/bin", "/lib", "/lib64")
             argv = []
             with open(config, "w") as stream:
-                stream.write("options:\n")
+                stream.write("from: host\noptions:\n")
                 for path in bindings:
                     stream.write(f"  - ro-bind-try: [{path}, {path}]\n")
                     argv += ["--ro-bind-try", path, path]
@@ -449,7 +449,7 @@ class ConfigSandboxTest(unittest.TestCase):
             argv += ["--setenv", "VALUE", "first", "--setenv", "VALUE", "second",
                      "--", "/bin/sh", "-c", 'printf "%s\\n" "$VALUE" "$1"',
                      "sh", "with a space"]
-            for args in ([config], argv):
+            for args in ([config], argv, ["--from", "host", *argv]):
                 result = subprocess.run([executable, *args], capture_output=True,
                                         text=True, check=True, timeout=10)
                 self.assertEqual(result.stdout, "second\nwith a space\n")
@@ -459,11 +459,42 @@ class ConfigSandboxTest(unittest.TestCase):
                         {"setenv": ["VALUE", "second"]}]
             result = subprocess.run(
                 [sys.executable, "-c", "import bwrap, sys; "
-                 f"spec = {{'options': {options!r}, 'command': {argv[-5:]!r}}}; "
+                 f"spec = {{'from': 'host', 'options': {options!r}, 'command': {argv[-5:]!r}}}; "
                  "sandbox = bwrap.spawn_config(bwrap.parse_config(spec)); "
                  "sys.exit(sandbox.wait())"],
                 capture_output=True, text=True, check=True, timeout=10)
             self.assertEqual(result.stdout, "second\nwith a space\n")
+
+    def test_parse_config_preserves_explicit_source_without_resolving_it(self):
+        self.assertEqual(bwrap.parse_config({"from": "host"}),
+                         {"from": "host", "options": []})
+        source = {"from": "docker://not-resolved:latest", "writable": "/unused"}
+        self.assertEqual(bwrap.parse_config(source), {**source, "options": []})
+
+    def test_source_validation_is_shared_across_frontends(self):
+        cases = [
+            ({"from": "unknown"}, "Invalid --from source"),
+            ({"from": "docker://"}, "requires a Docker image reference"),
+            ({"from": "host", "writable": "/unused"}, "--writable requires"),
+            ({"writable": "/unused"}, "--writable requires"),
+        ]
+        with tempfile.TemporaryDirectory(dir="/var/tmp") as work:
+            config = os.path.join(work, "sandbox.yml")
+            for source, diagnostic in cases:
+                with self.subTest(source=source):
+                    with self.assertRaisesRegex(ValueError, diagnostic):
+                        bwrap.parse_config(source)
+                    with open(config, "w") as stream:
+                        for key, value in source.items():
+                            stream.write(f"{key}: '{value}'\n")
+                        stream.write("command: [/bin/true]\n")
+                    cli = [arg for key, value in source.items()
+                           for arg in (f"--{key}", value)]
+                    for args in ([config], [*cli, "--", "/bin/true"]):
+                        result = subprocess.run([os.environ["BWRAP"], *args],
+                                                capture_output=True, text=True, timeout=10)
+                        self.assertNotEqual(result.returncode, 0)
+                        self.assertIn(diagnostic, result.stderr)
 
     def test_invalid_yaml_is_rejected_before_start(self):
         command = 'command: [/bin/sh, -c, "echo command-started"]\n'

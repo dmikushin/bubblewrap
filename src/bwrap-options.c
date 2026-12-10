@@ -79,6 +79,93 @@ set_error (char       **error,
   return -1;
 }
 
+static const char docker_source_prefix[] = "docker://";
+
+void
+bwrap_source_options_clear (BwrapSourceOptions *source)
+{
+  free (source->owned_from);
+  free (source->owned_writable);
+  *source = (BwrapSourceOptions) { 0 };
+}
+
+const char *
+bwrap_source_docker_image (const BwrapSourceOptions *source)
+{
+  if (source->from != NULL &&
+      strncmp (source->from, docker_source_prefix,
+               sizeof (docker_source_prefix) - 1) == 0)
+    return source->from + sizeof (docker_source_prefix) - 1;
+
+  return NULL;
+}
+
+int
+bwrap_source_validate (const BwrapSourceOptions *source,
+                       char                    **error)
+{
+  const char *image = bwrap_source_docker_image (source);
+
+  if (image != NULL)
+    {
+      if (image[0] == '\0' || image[0] == '-')
+        return set_error (error, "--from docker:// requires a Docker image reference");
+    }
+  else if (source->from != NULL && strcmp (source->from, "host") != 0)
+    return set_error (error, "Invalid --from source '%s' (expected host or docker://REF)",
+                      source->from);
+
+  if (source->writable != NULL)
+    {
+      if (image == NULL)
+        return set_error (error, "--writable requires --from docker://REF");
+      if (source->writable[0] != '/')
+        return set_error (error, "the writable directory must be an absolute path");
+    }
+
+  return 0;
+}
+
+int
+bwrap_source_option (const char *option, const char *const *args,
+                     int n_args, int *consumed, void *user_data,
+                     char **error)
+{
+  BwrapSourceOptions *source = user_data;
+  const char *equals = strchr (option, '=');
+  size_t len = equals ? (size_t) (equals - option) : strlen (option);
+  const char *name;
+  const char *value;
+  const char **slot;
+  char **owned;
+
+  if (len == sizeof ("--from") - 1 && memcmp (option, "--from", len) == 0)
+    {
+      name = "--from";
+      slot = &source->from;
+      owned = &source->owned_from;
+    }
+  else if (len == sizeof ("--writable") - 1 && memcmp (option, "--writable", len) == 0)
+    {
+      name = "--writable";
+      slot = &source->writable;
+      owned = &source->owned_writable;
+    }
+  else
+    return 1;
+
+  value = equals ? equals + 1 : n_args > 0 ? args[0] : NULL;
+  if (value == NULL || value[0] == '\0' || value[0] == '-')
+    return set_error (error, "%s takes an argument", name);
+  if (*slot != NULL)
+    return set_error (error, "%s may be given only once", name);
+
+  *owned = xstrdup (value);
+  *slot = *owned;
+  *consumed = equals ? 0 : 1;
+  return 0;
+}
+
 static void
 default_warn_handler (const char *message,
                       void       *user_data UNUSED)
@@ -293,8 +380,8 @@ bwrap_print_usage (FILE       *out,
            "    --perms OCTAL                Set permissions of next argument (--bind-data, --file, etc.)\n"
            "    --size BYTES                 Set size of next argument (only for --tmpfs)\n"
            "    --chmod OCTAL PATH           Change permissions of PATH (must already exist)\n"
-           "    --docker-image REF           Use the layers of the local Docker image REF as the root\n"
-           "    --docker-writable DIR        Keep the writable layer of --docker-image in DIR\n"
+           "    --from host|docker://REF     Select the sandbox source (default: host)\n"
+           "    --writable DIR               Keep the writable image layer in DIR\n"
           );
 }
 

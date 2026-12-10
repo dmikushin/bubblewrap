@@ -46,9 +46,7 @@ main (int argc, char **argv)
   int parsed;
   bool config_file = argc == 2 && is_config_path (argv[1]);
   bool elevated = geteuid () != getuid () || getegid () != getgid ();
-#ifdef BWRAP_DOCKER
-  BwrapDockerOptions docker = { 0 };
-#endif
+  BwrapSourceOptions source = { 0 };
 
   if (config_file && elevated)
     {
@@ -58,14 +56,14 @@ main (int argc, char **argv)
 
   opts = bwrap_options_new ();
   bwrap_options_set_program_name (opts, argv[0], NULL);
-#ifdef BWRAP_DOCKER
-  bwrap_options_set_unknown_option_handler (opts, bwrap_docker_option, &docker);
-#endif
-
   if (config_file)
-    parsed = bwrap_parse_yaml_config (opts, argv[1], &error);
+    parsed = bwrap_parse_yaml_config (opts, &source, argv[1], &error);
   else
-    parsed = bwrap_options_parse_argv (opts, argc - 1, (const char *const *) argv + 1, &error);
+    {
+      bwrap_options_set_unknown_option_handler (opts, bwrap_source_option, &source);
+      parsed = bwrap_options_parse_argv (opts, argc - 1, (const char *const *) argv + 1, &error);
+      bwrap_options_set_unknown_option_handler (opts, NULL, NULL);
+    }
 
   if (parsed != 0)
     goto out;
@@ -84,14 +82,21 @@ main (int argc, char **argv)
       goto out;
     }
 
-#ifdef BWRAP_DOCKER
-  if (docker.image != NULL && !elevated)
-    bwrap_docker_install_interrupt_cleanup ();
-  if (bwrap_docker_options_apply (&docker, opts, &error) != 0)
+  if (!config_file && bwrap_source_validate (&source, &error) != 0)
     goto out;
-  bwrap_options_set_unknown_option_handler (opts, NULL, NULL);
-  bwrap_docker_options_clear (&docker);
+
+  if (bwrap_source_docker_image (&source) != NULL)
+    {
+#ifdef BWRAP_DOCKER
+      if (!elevated)
+        bwrap_docker_install_interrupt_cleanup ();
+      if (bwrap_docker_source_apply (&source, opts, &error) != 0)
+        goto out;
+#else
+      fprintf (stderr, "bwrap: --from docker://REF requires Docker support, which was not built in\n");
+      goto out;
 #endif
+    }
 
   status = bwrap_engine_run (opts);
 
@@ -99,9 +104,7 @@ out:
   if (error != NULL)
     fprintf (stderr, "bwrap: %s\n", error);
   free (error);
-#ifdef BWRAP_DOCKER
-  bwrap_docker_options_clear (&docker);
-#endif
+  bwrap_source_options_clear (&source);
   bwrap_options_free (opts);
   return status;
 }

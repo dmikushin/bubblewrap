@@ -39,7 +39,7 @@ fi
 PATH_IN_IMAGE=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
 
 expected=$(docker run --rm --entrypoint /bin/sh "$IMAGE" -c "PATH=$PATH_IN_IMAGE cat /etc/os-release")
-actual=$("$BWRAP" --docker-image "$IMAGE" -- /bin/sh -c "PATH=$PATH_IN_IMAGE cat /etc/os-release")
+actual=$("$BWRAP" --from "docker://$IMAGE" -- /bin/sh -c "PATH=$PATH_IN_IMAGE cat /etc/os-release")
 
 if [ "$expected" != "$actual" ]; then
     echo "not ok - the sandbox does not report the same system as $IMAGE"
@@ -78,7 +78,7 @@ if docker run --rm --entrypoint /bin/sh "$IMAGE" -c 'echo probe > /bwrap-commit-
     fi
 
     expected=$(docker run --rm --entrypoint /bin/sh "$TAG" -c 'cat /bwrap-commit-marker')
-    actual=$("$BWRAP" --docker-image "$TAG" -- /bin/sh -c "PATH=$PATH_IN_IMAGE cat /bwrap-commit-marker")
+    actual=$("$BWRAP" --from "docker://$TAG" -- /bin/sh -c "PATH=$PATH_IN_IMAGE cat /bwrap-commit-marker")
 
     if [ "$expected" != "$actual" ]; then
         echo "not ok - an image made with docker commit does not boot from its own layers"
@@ -92,9 +92,9 @@ if docker run --rm --entrypoint /bin/sh "$IMAGE" -c 'echo probe > /bwrap-commit-
     # A writable layer that is kept must be usable by the next sandbox.
     WDIR=/var/tmp/bwrap-test-writable-$$
     rm -rf "$WDIR"
-    "$BWRAP" --docker-image "$IMAGE" --docker-writable "$WDIR" -- \
+    "$BWRAP" --from "docker://$IMAGE" --writable "$WDIR" -- \
         /bin/sh -c "PATH=$PATH_IN_IMAGE echo first > /bwrap-writable-marker" >/dev/null 2>&1
-    second=$("$BWRAP" --docker-image "$IMAGE" --docker-writable "$WDIR" -- \
+    second=$("$BWRAP" --from "docker://$IMAGE" --writable "$WDIR" -- \
         /bin/sh -c "PATH=$PATH_IN_IMAGE cat /bwrap-writable-marker" 2>&1 || true)
     rm -rf "$WDIR"
     if [ "$second" != "first" ]; then
@@ -107,7 +107,7 @@ if docker run --rm --entrypoint /bin/sh "$IMAGE" -c 'echo probe > /bwrap-commit-
 
     # The same reference, moved to another image, must boot the new content.
     docker tag "$IMAGE" "$TAG" >/dev/null 2>&1 || true
-    moved=$("$BWRAP" --docker-image "$TAG" -- /bin/sh -c "PATH=$PATH_IN_IMAGE cat /etc/os-release" 2>/dev/null | head -1 || true)
+    moved=$("$BWRAP" --from "docker://$TAG" -- /bin/sh -c "PATH=$PATH_IN_IMAGE cat /etc/os-release" 2>/dev/null | head -1 || true)
     if [ -n "$moved" ]; then
         echo "ok - a moved tag boots the image it points at now"
     fi

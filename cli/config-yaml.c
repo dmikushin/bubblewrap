@@ -130,6 +130,8 @@ read_options (ConfigReader *reader, bwrap_options *opts)
 
       mark = reader->event.start_mark;
       name = xstrdup ((const char *) reader->event.data.scalar.value);
+      if (strcmp (name, "from") == 0 || strcmp (name, "writable") == 0)
+        return config_error (reader, mark, "'from' and 'writable' must be top-level keys");
       status = read_args (reader, &args);
       if (status == 0)
         status = expect (reader, YAML_MAPPING_END_EVENT, "expected exactly one entry per option");
@@ -144,7 +146,8 @@ read_options (ConfigReader *reader, bwrap_options *opts)
 }
 
 static int
-read_config (ConfigReader *reader, bwrap_options *opts, ArgList *command)
+read_config (ConfigReader *reader, bwrap_options *opts, ArgList *command,
+             BwrapSourceOptions *source)
 {
   bool have_options = false;
   bool have_command = false;
@@ -185,6 +188,24 @@ read_config (ConfigReader *reader, bwrap_options *opts, ArgList *command)
           if (read_args (reader, command) != 0)
             return -1;
         }
+      else if (strcmp (key, "from") == 0)
+        {
+          if (source->from != NULL)
+            return config_error (reader, reader->event.start_mark, "duplicate 'from' key");
+          if (expect (reader, YAML_SCALAR_EVENT, "'from' must be a scalar") != 0)
+            return -1;
+          source->owned_from = xstrdup ((const char *) reader->event.data.scalar.value);
+          source->from = source->owned_from;
+        }
+      else if (strcmp (key, "writable") == 0)
+        {
+          if (source->writable != NULL)
+            return config_error (reader, reader->event.start_mark, "duplicate 'writable' key");
+          if (expect (reader, YAML_SCALAR_EVENT, "'writable' must be a scalar") != 0)
+            return -1;
+          source->owned_writable = xstrdup ((const char *) reader->event.data.scalar.value);
+          source->writable = source->owned_writable;
+        }
       else
         return config_error (reader, reader->event.start_mark, "unknown configuration key");
     }
@@ -197,11 +218,14 @@ read_config (ConfigReader *reader, bwrap_options *opts, ArgList *command)
   if (bwrap_options_finish_config (opts, command->count, (const char *const *) command->args,
                                    &error) != 0)
     return config_error (reader, command_mark, error ? error : "invalid command");
+  if (bwrap_source_validate (source, &error) != 0)
+    return config_error (reader, reader->event.start_mark, error ? error : "invalid sandbox source");
   return 0;
 }
 
 int
-bwrap_parse_yaml_config (bwrap_options *opts, const char *path, char **error)
+bwrap_parse_yaml_config (bwrap_options *opts, BwrapSourceOptions *source,
+                        const char *path, char **error)
 {
   cleanup_free unsigned char *contents = NULL;
   ConfigReader reader = { .path = path, .error = error };
@@ -237,7 +261,7 @@ bwrap_parse_yaml_config (bwrap_options *opts, const char *path, char **error)
       return -1;
     }
   yaml_parser_set_input_string (&reader.parser, contents, length);
-  status = read_config (&reader, opts, &command);
+  status = read_config (&reader, opts, &command, source);
   clear_args (&command);
   yaml_event_delete (&reader.event);
   yaml_parser_delete (&reader.parser);

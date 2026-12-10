@@ -1049,7 +1049,6 @@ static int
 sandbox_wait_timeout (SandboxObject *self,
                       double         timeout)
 {
-  int status = 0;
   int rc;
 
   if (self->pidfd >= 0)
@@ -1977,34 +1976,44 @@ config_validate_operation (const char *name, int argc, const char *const argv[],
   if (status <= 0)
     return status;
 
-#ifdef BWRAP_HAVE_DOCKER
-  {
-    BwrapDockerOptions docker = { 0 };
-    cleanup_free char *option = xasprintf ("--%s", name);
-    int consumed = 0;
-
-    status = bwrap_docker_option (option, argv, argc, &consumed, &docker, error);
-    bwrap_docker_options_clear (&docker);
-    if (status == 0 && consumed != argc)
-      {
-        *error = xasprintf ("Configuration option --%s has %d extra argument(s)",
-                            name, argc - consumed);
-        return -1;
-      }
-    if (status <= 0)
-      return status;
-  }
-#endif
-
   if (asprintf (error, "Unknown option --%s", name) < 0)
     *error = NULL;
   return -1;
+}
+
+static int
+config_source_string (PyObject *value, const char *key, const char **out)
+{
+  Py_ssize_t length;
+
+  if (value == NULL)
+    return 0;
+
+  if (!PyUnicode_Check (value))
+    {
+      PyErr_Format (PyExc_TypeError, "configuration %s must be a string", key);
+      return -1;
+    }
+
+  *out = PyUnicode_AsUTF8AndSize (value, &length);
+  if (*out == NULL)
+    return -1;
+
+  if (memchr (*out, '\0', (size_t) length) != NULL)
+    {
+      PyErr_Format (PyExc_ValueError, "configuration %s cannot contain NUL bytes", key);
+      return -1;
+    }
+
+  return 0;
 }
 
 static PyObject *
 decode_config (PyObject *mapping, bool require_command)
 {
   PyObject *items = NULL, *options = NULL, *command = NULL;
+  PyObject *from = NULL, *writable = NULL;
+  BwrapSourceOptions source = { 0 };
   PyObject *entries = NULL, *operation = NULL, *keep = NULL;
   PyObject *normalized_options = NULL, *normalized_command = NULL;
   PyObject *result = NULL;
@@ -2033,6 +2042,10 @@ decode_config (PyObject *mapping, bool require_command)
         options = PyTuple_GET_ITEM (pair, 1);
       else if (PyUnicode_CompareWithASCIIString (key, "command") == 0 && command == NULL)
         command = PyTuple_GET_ITEM (pair, 1);
+      else if (PyUnicode_CompareWithASCIIString (key, "from") == 0 && from == NULL)
+        from = PyTuple_GET_ITEM (pair, 1);
+      else if (PyUnicode_CompareWithASCIIString (key, "writable") == 0 && writable == NULL)
+        writable = PyTuple_GET_ITEM (pair, 1);
       else
         {
           PyErr_Format (PyExc_ValueError, "unknown or duplicate configuration key %R", key);
@@ -2150,9 +2163,20 @@ decode_config (PyObject *mapping, bool require_command)
         goto out;
     }
 
+  if (config_source_string (from, "from", &source.from) != 0 ||
+      config_source_string (writable, "writable", &source.writable) != 0)
+    goto out;
+  if (bwrap_source_validate (&source, &error) != 0)
+    {
+      PyErr_SetString (PyExc_ValueError, error != NULL ? error : "invalid sandbox source");
+      goto out;
+    }
+
   result = PyDict_New ();
   if (result != NULL &&
-      (PyDict_SetItemString (result, "options", normalized_options) != 0 ||
+      ((from != NULL && PyDict_SetItemString (result, "from", from) != 0) ||
+       (writable != NULL && PyDict_SetItemString (result, "writable", writable) != 0) ||
+       PyDict_SetItemString (result, "options", normalized_options) != 0 ||
        (normalized_command != NULL &&
         PyDict_SetItemString (result, "command", normalized_command) != 0)))
     Py_CLEAR (result);
@@ -2186,18 +2210,17 @@ module_spawn_config (PyObject *Py_UNUSED (self), PyObject *mapping)
   int argc, rc;
   Py_ssize_t i;
   char *error = NULL;
-  bwrap_options *opts;
-#ifdef BWRAP_HAVE_DOCKER
-  BwrapDockerOptions docker = { 0 };
-#endif
+  bwrap_options *opts = NULL;
+  BwrapSourceOptions source = { 0 };
 
   if (decoded == NULL)
     return NULL;
 
+  if (config_source_string (PyDict_GetItemString (decoded, "from"), "from", &source.from) != 0 ||
+      config_source_string (PyDict_GetItemString (decoded, "writable"), "writable", &source.writable) != 0)
+    goto out;
+
   opts = bwrap_options_new ();
-#ifdef BWRAP_HAVE_DOCKER
-  bwrap_options_set_unknown_option_handler (opts, bwrap_docker_option, &docker);
-#endif
   operations = PyDict_GetItemString (decoded, "options");
   for (i = 0; i < PyList_GET_SIZE (operations); i++)
     {
@@ -2230,9 +2253,8 @@ module_spawn_config (PyObject *Py_UNUSED (self), PyObject *mapping)
     }
 
 #ifdef BWRAP_HAVE_DOCKER
-  bwrap_options_set_unknown_option_handler (opts, NULL, NULL);
   Py_BEGIN_ALLOW_THREADS
-  rc = bwrap_docker_options_apply (&docker, opts, &error);
+  rc = bwrap_docker_source_apply (&source, opts, &error);
   Py_END_ALLOW_THREADS
   if (rc != 0)
     {
@@ -2242,6 +2264,12 @@ module_spawn_config (PyObject *Py_UNUSED (self), PyObject *mapping)
     }
   if (PyErr_CheckSignals () != 0)
     goto out;
+#else
+  if (bwrap_source_docker_image (&source) != NULL)
+    {
+      PyErr_SetString (PyExc_ValueError, "Docker source is unavailable in this build");
+      goto out;
+    }
 #endif
 
   options_obj = Options_from_pointer (opts);
@@ -2250,9 +2278,6 @@ module_spawn_config (PyObject *Py_UNUSED (self), PyObject *mapping)
     result = spawn_prepared (options_obj);
 
 out:
-#ifdef BWRAP_HAVE_DOCKER
-  bwrap_docker_options_clear (&docker);
-#endif
   free (error);
   bwrap_options_free (opts);
   PyMem_Free (argv);
@@ -2506,10 +2531,12 @@ pick_free_port (void)
   return port;
 }
 
-/* Where the package keeps the programs it ships: the SSH init, dropbearkey
- * and the Docker broker. Set by bwrap/__init__.py, so that a wheel finds
- * them next to itself. */
+#endif /* BWRAP_HAVE_SSH */
+
+/* Where the wheel keeps its SSH helper programs. */
+#ifdef BWRAP_HAVE_SSH
 static char helper_dir[PATH_MAX];
+#endif
 
 static PyObject *
 module_set_helper_dir (PyObject *Py_UNUSED (self),
@@ -2520,12 +2547,17 @@ module_set_helper_dir (PyObject *Py_UNUSED (self),
   if (!PyArg_ParseTuple (args, "s", &path))
     return NULL;
 
+#ifdef BWRAP_HAVE_SSH
   snprintf (helper_dir, sizeof (helper_dir), "%s", path);
+#endif
+#ifdef BWRAP_HAVE_DOCKER
   bwrap_docker_set_helper_dir (path);
+#endif
 
   Py_RETURN_NONE;
 }
 
+#ifdef BWRAP_HAVE_SSH
 /* A tool of the given name in the package directory, or NULL. The caller
  * owns the buffer: two tools are resolved one after the other, and a shared
  * buffer would make the second path overwrite the first. */

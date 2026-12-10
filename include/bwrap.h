@@ -150,6 +150,28 @@ BWRAP_API int bwrap_options_set_unknown_option_handler (bwrap_options          *
                                                         bwrap_unknown_option_fn handler,
                                                         void                   *user_data);
 
+/* Source selection for frontends. Zero-initialize before use. Values assigned
+ * directly are borrowed and must stay alive until application. The CLI
+ * callback makes its own copies; release them with bwrap_source_options_clear.
+ * A NULL from value means host. */
+typedef struct
+{
+  const char *from;
+  const char *writable;
+  char *owned_from;
+  char *owned_writable;
+} BwrapSourceOptions;
+
+BWRAP_API void bwrap_source_options_clear (BwrapSourceOptions *source);
+
+BWRAP_API int bwrap_source_validate (const BwrapSourceOptions *source,
+                                     char                    **error);
+/* Returns the Docker reference for a validated source, or NULL for host. */
+BWRAP_API const char *bwrap_source_docker_image (const BwrapSourceOptions *source);
+BWRAP_API int bwrap_source_option (const char *option, const char *const *args,
+                                   int n_args, int *consumed, void *user_data,
+                                   char **error);
+
 /* Records environment entries - each "NAME=value" - that are applied before
  * everything the command line records, so that --setenv, --unsetenv and
  * --clearenv still win over them. The environment is cleared first. May be

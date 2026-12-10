@@ -1107,7 +1107,7 @@ setup_rootfs_layers (void)
       die_with_error ("Can't mount the writable layer");
     }
 
-  /* A directory kept with --docker-writable is reused from one sandbox to
+  /* A directory kept with --writable is reused from one sandbox to
    * the next, so the two directories may already be there. */
   if ((mkdir ("writable/upper", 0755) != 0 && errno != EEXIST) ||
       (mkdir ("writable/work", 0755) != 0 && errno != EEXIST))
