@@ -372,6 +372,25 @@ test_unshare_flags_are_individual (void)
          "--unshare-all with --share-net keeps the network namespace");
 }
 
+static void
+test_option_classes (void)
+{
+  check (bwrap_config_option_class ("bind") == BWRAP_OPTION_CLASS_LAYOUT, "bind is layout");
+  check (bwrap_config_option_class ("ro-bind-try") == BWRAP_OPTION_CLASS_LAYOUT, "ro-bind-try is layout");
+  check (bwrap_config_option_class ("perms") == BWRAP_OPTION_CLASS_LAYOUT, "the perms modifier is layout");
+  check (bwrap_config_option_class ("setenv") == BWRAP_OPTION_CLASS_LAYOUT, "setenv is layout");
+  check (bwrap_config_option_class ("uid") == BWRAP_OPTION_CLASS_PRIVILEGED, "uid is privileged");
+  check (bwrap_config_option_class ("cap-add") == BWRAP_OPTION_CLASS_PRIVILEGED, "cap-add is privileged");
+  check (bwrap_config_option_class ("dev-bind") == BWRAP_OPTION_CLASS_PRIVILEGED, "dev-bind is privileged");
+  check (bwrap_config_option_class ("unshare-user-try") == BWRAP_OPTION_CLASS_PRIVILEGED, "namespace flags are privileged");
+  check (bwrap_config_option_class ("bind-data") == BWRAP_OPTION_CLASS_PRIVILEGED, "descriptor options are privileged");
+  check (bwrap_config_option_class ("exec-fd") == BWRAP_OPTION_CLASS_PRIVILEGED, "exec-fd is privileged");
+  check (bwrap_config_option_class ("args") == BWRAP_OPTION_CLASS_CONTROL, "args is a control");
+  check (bwrap_config_option_class ("from") == BWRAP_OPTION_CLASS_UNKNOWN, "a source selector is not an option");
+  check (bwrap_config_option_class ("--bind") == BWRAP_OPTION_CLASS_UNKNOWN, "names carry no dashes");
+  check (bwrap_config_option_class ("no-such-option") == BWRAP_OPTION_CLASS_UNKNOWN, "unknown names are unknown");
+  check (bwrap_config_option_class (NULL) == BWRAP_OPTION_CLASS_UNKNOWN, "NULL is unknown");
+}
 
 /* A sandbox started with a liveness descriptor must be torn down as soon as
  * the last copy of the write end is closed, and must keep running while it
@@ -447,6 +466,7 @@ main (void)
   test_spawn_does_not_wait ();
   test_sandbox_is_isolated_from_the_caller ();
   test_unshare_flags_are_individual ();
+  test_option_classes ();
   test_liveness_descriptor ();
 
   printf ("1..%d\n", checks);

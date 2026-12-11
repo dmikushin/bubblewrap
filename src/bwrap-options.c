@@ -129,6 +129,29 @@ config_option_lookup (const char *name, size_t length)
   return NULL;
 }
 
+BwrapOptionClass
+bwrap_config_option_class (const char *name)
+{
+  const ConfigOption *option;
+  char spelling[64];
+
+  if (name == NULL || name[0] == '-' ||
+      snprintf (spelling, sizeof (spelling), "--%s", name) >= (int) sizeof (spelling))
+    return BWRAP_OPTION_CLASS_UNKNOWN;
+
+  option = config_option_lookup (spelling, strlen (spelling));
+  if (option == NULL || option->scope == CONFIG_SOURCE)
+    return BWRAP_OPTION_CLASS_UNKNOWN;
+  if (option->scope == CONFIG_CONTROL)
+    return BWRAP_OPTION_CLASS_CONTROL;
+
+#define BWRAP_LAYOUT(layout) if (option->id == OPTION_##layout) return BWRAP_OPTION_CLASS_LAYOUT;
+#include "bwrap-layout.def"
+#undef BWRAP_LAYOUT
+
+  return BWRAP_OPTION_CLASS_PRIVILEGED;
+}
+
 BwrapConfigField
 bwrap_config_field_id (const char *name)
 {

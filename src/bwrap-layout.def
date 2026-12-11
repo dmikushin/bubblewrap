@@ -1,0 +1,26 @@
+/* SPDX-License-Identifier: LGPL-2.0-or-later */
+/* The operations that only arrange what the sandbox sees: mounts inside
+ * the sandbox's own tree and its environment. A launcher that composes a
+ * sandbox from a user's request together with its own identity and
+ * privilege settings accepts exactly these from the user
+ * (bwrap_config_option_class). Every option not listed here is
+ * privileged, including options added to bwrap-config.def later: a new
+ * option is refused by such launchers until it is classified here.
+ *
+ * Deliberately absent: uid/gid and every namespace option (identity),
+ * cap-add/cap-drop, seccomp, labels, dev-bind (device access), lock-file,
+ * proc/dev/mqueue/hostname/chdir/clearenv (the launcher's own layout), and
+ * every option taking a file descriptor (the launcher's descriptors). */
+BWRAP_LAYOUT(BIND)
+BWRAP_LAYOUT(BIND_TRY)
+BWRAP_LAYOUT(RO_BIND)
+BWRAP_LAYOUT(RO_BIND_TRY)
+BWRAP_LAYOUT(REMOUNT_RO)
+BWRAP_LAYOUT(TMPFS)
+BWRAP_LAYOUT(DIR)
+BWRAP_LAYOUT(SYMLINK)
+BWRAP_LAYOUT(CHMOD)
+BWRAP_LAYOUT(PERMS)
+BWRAP_LAYOUT(SIZE)
+BWRAP_LAYOUT(SETENV)
+BWRAP_LAYOUT(UNSETENV)

@@ -129,6 +129,22 @@ typedef enum
   BWRAP_CONFIG_FIELD_COMMAND,
 } BwrapConfigField;
 
+/* How a launcher may treat an option of a configuration mapping, named as
+ * in `options` (without leading dashes). LAYOUT options only arrange what
+ * the sandbox sees (src/bwrap-layout.def); PRIVILEGED ones set identity,
+ * privilege, namespaces or descriptors, and so does every option bwrap does
+ * not classify as layout; CONTROL ones are invocation controls, not
+ * operations. UNKNOWN: no such option. */
+typedef enum
+{
+  BWRAP_OPTION_CLASS_UNKNOWN = 0,
+  BWRAP_OPTION_CLASS_LAYOUT,
+  BWRAP_OPTION_CLASS_PRIVILEGED,
+  BWRAP_OPTION_CLASS_CONTROL,
+} BwrapOptionClass;
+
+BWRAP_API BwrapOptionClass bwrap_config_option_class (const char *name);
+
 BWRAP_API BwrapConfigField bwrap_config_field_id (const char *name);
 
 /* Validate configuration syntax without applying operations or accessing
