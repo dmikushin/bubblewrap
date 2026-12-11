@@ -33,6 +33,14 @@
 #include <sys/capability.h>
 #include <sys/prctl.h>
 #include <sys/syscall.h>
+
+/* move_mount(2) has a glibc wrapper and <sys/mount.h> constants only since
+ * glibc 2.36; the syscall and its flag are older (Linux 5.2). Calling it
+ * directly builds on the oldest supported system (Ubuntu 22.04, glibc 2.35),
+ * where <linux/mount.h> cannot be included beside <sys/mount.h>. */
+#ifndef MOVE_MOUNT_F_EMPTY_PATH
+#define MOVE_MOUNT_F_EMPTY_PATH 0x00000004
+#endif
 #include <fcntl.h>
 #include <linux/sched.h>
 #include <linux/seccomp.h>
@@ -1111,8 +1119,8 @@ setup_rootfs_layers (void)
       if (mkdir (path, 0755) != 0)
         die_with_error ("Creating %s failed", path);
 
-      if (move_mount (opts->layer_fds[i], "", AT_FDCWD, path,
-                      MOVE_MOUNT_F_EMPTY_PATH) != 0)
+      if (syscall (SYS_move_mount, opts->layer_fds[i], "", AT_FDCWD, path,
+                   MOVE_MOUNT_F_EMPTY_PATH) != 0)
         die_with_error ("Can't attach layer %zu", i);
 
       close (opts->layer_fds[i]);
