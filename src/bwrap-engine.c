@@ -2581,18 +2581,16 @@ bwrap_engine_run (bwrap_options *options)
     execvp (opts->command_argv[0], opts->command_argv);
 
   /* Only reached when the exec failed. */
+  if (setup_finished_pipe[1] != -1)
     {
-      if (setup_finished_pipe[1] != -1)
-        {
-          int saved_errno = errno;
-          char data = 0;
-          res = write_to_fd (setup_finished_pipe[1], &data, 1);
-          errno = saved_errno;
-          /* Ignore res, if e.g. the parent died and closed setup_finished_pipe[0]
-             we don't want to error out here */
-        }
-      die_with_error ("execute %s", opts->command_argv[0]);
+      int saved_errno = errno;
+      char data = 0;
+      res = write_to_fd (setup_finished_pipe[1], &data, 1);
+      errno = saved_errno;
+      /* Ignore res, if e.g. the parent died and closed setup_finished_pipe[0]
+         we don't want to error out here */
     }
+  die_with_error ("execute %s", opts->command_argv[0]);
 
   return 0;
 }

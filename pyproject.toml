@@ -4,7 +4,7 @@ build-backend = "scikit_build_core.build"
 
 [project]
 name = "bwrap"
-version = "0.8.0"
+version = "0.8.1"
 description = "Python bindings for libbwrap: background sandboxes, interactive SSH sandboxes and sandboxes booted from the layers of a Docker image"
 requires-python = ">=3.9"
 license = { text = "LGPL-2.0-or-later" }
