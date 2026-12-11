@@ -146,6 +146,12 @@ endforeach()
 # is part of libbwrap, which only knows about layers.
 option(BWRAP_DOCKER "Build the Docker image layer support" ON)
 
+# Where an installed bwrap finds its broker. A launcher that installs bwrap
+# under its own name and directory (dario installs it as
+# /usr/libexec/dario/dario-bwrap) points this at that directory.
+set(BWRAP_DOCKER_BROKER_DIR "${CMAKE_INSTALL_FULL_LIBEXECDIR}/bwrap" CACHE PATH
+  "Directory of the installed bwrap-docker-broker")
+
 if(BWRAP_DOCKER)
   add_executable(bwrap_docker_broker src/bwrap-docker-broker.c)
   set_target_properties(bwrap_docker_broker PROPERTIES
@@ -167,7 +173,7 @@ if(BWRAP_DOCKER)
   target_compile_definitions(bwrap_docker PUBLIC _GNU_SOURCE)
   target_compile_definitions(bwrap_docker PRIVATE
     BWRAP_DOCKER_BROKER_BUILD_PATH="$<TARGET_FILE:bwrap_docker_broker>"
-    BWRAP_DOCKER_BROKER_INSTALL_PATH="${CMAKE_INSTALL_FULL_LIBEXECDIR}/bwrap/bwrap-docker-broker"
+    BWRAP_DOCKER_BROKER_INSTALL_PATH="${BWRAP_DOCKER_BROKER_DIR}/bwrap-docker-broker"
   )
   target_compile_options(bwrap_docker PRIVATE ${BWRAP_WARNINGS})
   target_link_libraries(bwrap_docker PUBLIC bwrap_static)
@@ -183,7 +189,7 @@ endif()
 install(TARGETS bwrap RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR})
 if(TARGET bwrap_docker_broker)
   install(TARGETS bwrap_docker_broker
-    RUNTIME DESTINATION ${CMAKE_INSTALL_LIBEXECDIR}/bwrap)
+    RUNTIME DESTINATION ${BWRAP_DOCKER_BROKER_DIR})
 endif()
 
 # The library and its public header, for embedders that link libbwrap
@@ -376,7 +382,7 @@ if(BWRAP_PYTHON_MODULE AND Python3_Interpreter_FOUND AND Python3_Development.Mod
     target_compile_definitions(bwrap_python PRIVATE
       BWRAP_HAVE_DOCKER
       BWRAP_DOCKER_BROKER_BUILD_PATH="$<TARGET_FILE:bwrap_docker_broker>"
-      BWRAP_DOCKER_BROKER_INSTALL_PATH="${CMAKE_INSTALL_FULL_LIBEXECDIR}/bwrap/bwrap-docker-broker"
+      BWRAP_DOCKER_BROKER_INSTALL_PATH="${BWRAP_DOCKER_BROKER_DIR}/bwrap-docker-broker"
     )
   endif()
   if(TARGET bwrap_ssh_init)

@@ -23,6 +23,7 @@
 #include <fcntl.h>
 #include <inttypes.h>
 #include <limits.h>
+#include <stddef.h>
 #include <stdint.h>
 #include <time.h>
 #include <stdio.h>
@@ -32,7 +33,18 @@
 #include <sys/stat.h>
 #include <sys/mount.h>
 #include <sys/un.h>
+#include <sys/syscall.h>
 #include <unistd.h>
+
+/* open_tree(2) has a glibc wrapper and <sys/mount.h> constants only since
+ * glibc 2.36; the syscall is Linux 5.2. Called directly, the broker builds
+ * on the oldest supported system (Ubuntu 22.04, glibc 2.35). */
+#ifndef OPEN_TREE_CLONE
+#define OPEN_TREE_CLONE 1
+#endif
+#ifndef OPEN_TREE_CLOEXEC
+#define OPEN_TREE_CLOEXEC O_CLOEXEC
+#endif
 
 #define BOLT_MAGIC 0xED0CDAEDu
 #define BRANCH_PAGE 0x01
@@ -828,7 +840,7 @@ main (int argc, char **argv)
   for (i = 0; i < chain_length; i++)
     {
       snprintf (path, sizeof (path), "%s/%" PRIu64 "/fs", argv[2], chain[i]->id);
-      fds[i] = open_tree (AT_FDCWD, path, OPEN_TREE_CLONE | OPEN_TREE_CLOEXEC);
+      fds[i] = syscall (SYS_open_tree, AT_FDCWD, path, OPEN_TREE_CLONE | OPEN_TREE_CLOEXEC);
       if (fds[i] < 0)
         {
           fprintf (stderr, "broker: open_tree %s: %s\n", path, strerror (errno));
