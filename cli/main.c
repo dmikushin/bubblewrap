@@ -164,7 +164,12 @@ main (int argc, char **argv)
 
 out:
   if (error != NULL)
-    fprintf (stderr, "bwrap: %s\n", error);
+    {
+      int report = bwrap_options_get_setup_error_fd (opts);
+      fprintf (stderr, "bwrap: %s\n", error);
+      if (report != -1)
+        dprintf (report, "%s\n", error);
+    }
   free (error);
   bwrap_source_options_clear (&source);
   bwrap_options_free (opts);

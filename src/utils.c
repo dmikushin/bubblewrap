@@ -50,23 +50,38 @@ warn (const char *format, ...)
   va_end (args);
 }
 
+int setup_error_fd = -1;
+
+/* Print a fatal message as bwrap always has, and hand the same text to the
+ * launcher's --setup-error-fd. */
+__attribute__((format(printf, 2, 0))) static void
+die_message (const char *suffix, const char *format, va_list args)
+{
+  char message[4096];
+  int n = vsnprintf (message, sizeof (message), format, args);
+  if (n < 0)
+    message[0] = '\0';
+
+  fprintf (stderr, "bwrap: %s%s\n", message, suffix);
+  fflush (stderr);
+  if (setup_error_fd != -1)
+    {
+      dprintf (setup_error_fd, "%s%s\n", message, suffix);
+      close (setup_error_fd);
+      setup_error_fd = -1;
+    }
+}
+
 void
 die_with_error (const char *format, ...)
 {
   va_list args;
-  int errsv;
+  char suffix[512];
 
-  errsv = errno;
-
-  fprintf (stderr, "bwrap: ");
-
+  snprintf (suffix, sizeof (suffix), ": %s", strerror (errno));
   va_start (args, format);
-  vfprintf (stderr, format, args);
+  die_message (suffix, format, args);
   va_end (args);
-
-  fprintf (stderr, ": %s\n", strerror (errsv));
-
-  fflush (stderr);
   _exit (1);
 }
 
@@ -76,10 +91,8 @@ die (const char *format, ...)
   va_list args;
 
   va_start (args, format);
-  warnv (format, args);
+  die_message ("", format, args);
   va_end (args);
-
-  fflush (stderr);
   _exit (1);
 }
 
@@ -111,6 +124,8 @@ die_oom (void)
 {
   fputs ("Out of memory\n", stderr);
   fflush (stderr);
+  if (setup_error_fd != -1)
+    (void) write (setup_error_fd, "Out of memory\n", 14);
   _exit (1);
 }
 

@@ -137,6 +137,8 @@ struct bwrap_options
   int opt_userns_block_fd;
   int opt_info_fd;
   int opt_json_status_fd;
+  int opt_exec_fd;
+  int opt_setup_error_fd;
   int opt_seccomp_fd;
   /* File descriptors given with --add-seccomp-fd, read by the engine */
   int   *add_seccomp_fds;

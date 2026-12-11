@@ -8,7 +8,7 @@ srcd=$(cd $(dirname "$0") && pwd)
 
 bn=$(basename "$0")
 
-echo "1..58"
+echo "1..61"
 
 # Test help
 ${BWRAP} --help > help.txt
@@ -531,5 +531,39 @@ FOO=wrong BAR=wrong $RUN --clearenv /usr/bin/env > stdout
 echo "PWD=$(pwd -P)" > reference
 assert_files_equal stdout reference
 echo "ok - environment manipulation"
+
+# --exec-fd runs the inode open on the descriptor; argv[0] is only a name,
+# and the command inherits neither descriptor.
+$RUN --exec-fd 7 -- not-a-path -c 'echo "$0"; ls /proc/self/fd' 7<"$(command -v bash)" > stdout
+assert_file_has_content stdout '^not-a-path$'
+assert_not_file_has_content stdout '^7$'
+echo "ok - --exec-fd executes the descriptor"
+
+# --setup-error-fd: end of file without data once the command runs, while it
+# is still running ...
+exec 8> setup-error
+$RUN --setup-error-fd 8 -- sh -c 'sleep 1; echo done' > stdout 8>&8 &
+running=$!
+exec 8>&-
+timeout 0.8 cat setup-error > /dev/null
+test ! -s setup-error
+wait $running
+assert_file_has_content stdout '^done$'
+echo "ok - --setup-error-fd is silent when the command starts"
+
+# ... and the failure's text otherwise, from setup and from parsing.
+if $RUN --setup-error-fd 8 --bind /nonexistent-source /x -- true 8> setup-error; then
+    assert_not_reached bad bind succeeded
+fi
+assert_file_has_content setup-error 'nonexistent-source'
+if $RUN --setup-error-fd 8 -- /nonexistent-command 8> setup-error; then
+    assert_not_reached missing command succeeded
+fi
+assert_file_has_content setup-error 'nonexistent-command'
+if $BWRAP --setup-error-fd 8 --no-such-option -- true 8> setup-error 2>/dev/null; then
+    assert_not_reached bogus option accepted
+fi
+assert_file_has_content setup-error 'no-such-option'
+echo "ok - --setup-error-fd carries the failure"
 
 echo "ok - End of test"

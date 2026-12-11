@@ -32,6 +32,8 @@
 #include <sys/signalfd.h>
 #include <sys/capability.h>
 #include <sys/prctl.h>
+#include <sys/syscall.h>
+#include <fcntl.h>
 #include <linux/sched.h>
 #include <linux/seccomp.h>
 #include <linux/filter.h>
@@ -1710,6 +1712,17 @@ bwrap_engine_run (bwrap_options *options)
   opts = options;
   ns_infos_init ();
 
+  /* Both descriptors belong to bwrap alone: the command must not inherit
+   * them, and the exec that starts it is what closes the error channel. */
+  if (opts->opt_setup_error_fd != -1)
+    {
+      if (fcntl (opts->opt_setup_error_fd, F_SETFD, FD_CLOEXEC) != 0)
+        die_with_error ("--setup-error-fd");
+      setup_error_fd = opts->opt_setup_error_fd;
+    }
+  if (opts->opt_exec_fd != -1 && fcntl (opts->opt_exec_fd, F_SETFD, FD_CLOEXEC) != 0)
+    die_with_error ("--exec-fd");
+
   real_uid = getuid ();
   real_gid = getgid ();
 
@@ -2034,6 +2047,14 @@ bwrap_engine_run (bwrap_options *options)
       res = write (child_wait_fd, &val, 8);
       /* Ignore res, if e.g. the child died and closed child_wait_fd we don't want to error out here */
       close (child_wait_fd);
+
+      /* The sandbox holds its own copy and reports its setup failures;
+         the end of file the launcher waits for is the command's exec. */
+      if (setup_error_fd != -1)
+        {
+          close (setup_error_fd);
+          setup_error_fd = -1;
+        }
 
       return monitor_child (event_fd, wait_pid, setup_finished_pipe[0]);
     }
@@ -2546,7 +2567,12 @@ bwrap_engine_run (bwrap_options *options)
          we don't want to error out here */
     }
 
-  if (execvp (opts->command_argv[0], opts->command_argv) == -1)
+  if (opts->opt_exec_fd != -1)
+    syscall (SYS_execveat, opts->opt_exec_fd, "", opts->command_argv, environ, AT_EMPTY_PATH);
+  else
+    execvp (opts->command_argv[0], opts->command_argv);
+
+  /* Only reached when the exec failed. */
     {
       if (setup_finished_pipe[1] != -1)
         {
@@ -2557,7 +2583,7 @@ bwrap_engine_run (bwrap_options *options)
           /* Ignore res, if e.g. the parent died and closed setup_finished_pipe[0]
              we don't want to error out here */
         }
-      die_with_error ("execvp %s", opts->command_argv[0]);
+      die_with_error ("execute %s", opts->command_argv[0]);
     }
 
   return 0;

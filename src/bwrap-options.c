@@ -280,6 +280,8 @@ bwrap_options_new (void)
   opts->opt_userns_block_fd = -1;
   opts->opt_info_fd = -1;
   opts->opt_json_status_fd = -1;
+  opts->opt_exec_fd = -1;
+  opts->opt_setup_error_fd = -1;
   opts->opt_seccomp_fd = -1;
   opts->opt_userns_fd = -1;
   opts->opt_userns2_fd = -1;
@@ -1234,6 +1236,28 @@ bwrap_options_set_json_status_fd (bwrap_options *opts,
 }
 
 int
+bwrap_options_set_exec_fd (bwrap_options *opts,
+                           int            fd,
+                           char         **error)
+{
+  return set_fd_option (opts, &opts->opt_exec_fd, "--exec-fd", fd, error);
+}
+
+int
+bwrap_options_set_setup_error_fd (bwrap_options *opts,
+                                  int            fd,
+                                  char         **error)
+{
+  return set_fd_option (opts, &opts->opt_setup_error_fd, "--setup-error-fd", fd, error);
+}
+
+int
+bwrap_options_get_setup_error_fd (const bwrap_options *opts)
+{
+  return opts->opt_setup_error_fd;
+}
+
+int
 bwrap_options_seccomp_fd (bwrap_options *opts,
                           int            fd,
                           char         **error)
@@ -1592,6 +1616,20 @@ parse_args_recurse (bwrap_options  *opts,
           break;
         case OPTION_LOCK_FILE:
           if (apply && bwrap_options_lock_file (opts, argv[1], error) != 0)
+            return -1;
+          break;
+        case OPTION_EXEC_FD:
+          if (parse_fd (argv[1], &the_fd, error) != 0)
+            return -1;
+
+          if (apply && bwrap_options_set_exec_fd (opts, the_fd, error) != 0)
+            return -1;
+          break;
+        case OPTION_SETUP_ERROR_FD:
+          if (parse_fd (argv[1], &the_fd, error) != 0)
+            return -1;
+
+          if (apply && bwrap_options_set_setup_error_fd (opts, the_fd, error) != 0)
             return -1;
           break;
         case OPTION_SYNC_FD:
@@ -1999,6 +2037,8 @@ bwrap_options_collect_fds (const bwrap_options *opts,
   collect_fd (fds, max_fds, n_fds, opts->opt_userns_block_fd);
   collect_fd (fds, max_fds, n_fds, opts->opt_info_fd);
   collect_fd (fds, max_fds, n_fds, opts->opt_json_status_fd);
+  collect_fd (fds, max_fds, n_fds, opts->opt_exec_fd);
+  collect_fd (fds, max_fds, n_fds, opts->opt_setup_error_fd);
   collect_fd (fds, max_fds, n_fds, opts->opt_seccomp_fd);
 
   for (i = 0; i < opts->n_add_seccomp_fds; i++)

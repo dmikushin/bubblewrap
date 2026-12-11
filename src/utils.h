@@ -59,6 +59,8 @@ void  die_with_error (const char *format,
 void  die (const char *format,
            ...) __attribute__((__noreturn__)) __attribute__((format (printf, 1, 2)));
 void  die_oom (void) __attribute__((__noreturn__));
+/* --setup-error-fd: a fatal message is also written here; -1 for none. */
+extern int setup_error_fd;
 /* Returns 0 if the SELinux label can be used on this system, or -1 with
  * a malloc()ed message in *error. */
 int   label_validate (const char *label,

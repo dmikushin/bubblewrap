@@ -347,6 +347,17 @@ BWRAP_API int bwrap_options_set_info_fd (bwrap_options *opts,
 BWRAP_API int bwrap_options_set_json_status_fd (bwrap_options *opts,
                                       int            fd,
                                       char         **error);
+/* Run the command by execveat(fd, "", AT_EMPTY_PATH) rather than by
+ * searching for argv[0]. */
+BWRAP_API int bwrap_options_set_exec_fd (bwrap_options *opts,
+                                         int            fd,
+                                         char         **error);
+/* Also write a setup failure's message to fd; bwrap's copies are closed once
+ * the command runs, so end of file without data means the command started. */
+BWRAP_API int bwrap_options_set_setup_error_fd (bwrap_options *opts,
+                                                int            fd,
+                                                char         **error);
+BWRAP_API int bwrap_options_get_setup_error_fd (const bwrap_options *opts);
 BWRAP_API int bwrap_options_seccomp_fd (bwrap_options *opts,
                               int            fd,
                               char         **error);
