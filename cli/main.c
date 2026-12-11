@@ -65,7 +65,7 @@ check_config (const char *program_name, const char *path, char **error)
 #ifndef BWRAP_DOCKER
   if (bwrap_source_docker_image (&source) != NULL)
     {
-      fprintf (stderr, "bwrap: --from docker://REF requires Docker support, which was not built in\n");
+      error = strdup ("--from docker://REF requires Docker support, which was not built in");
       goto out;
     }
 #endif
@@ -140,7 +140,7 @@ main (int argc, char **argv)
 
   if (!bwrap_options_has_command (opts))
     {
-      fprintf (stderr, "bwrap: Configuration requires a non-empty command\n");
+      error = strdup ("Configuration requires a non-empty command");
       goto out;
     }
 
@@ -155,7 +155,7 @@ main (int argc, char **argv)
       if (bwrap_docker_source_apply (&source, opts, &error) != 0)
         goto out;
 #else
-      fprintf (stderr, "bwrap: --from docker://REF requires Docker support, which was not built in\n");
+      error = strdup ("--from docker://REF requires Docker support, which was not built in");
       goto out;
 #endif
     }

@@ -8,7 +8,7 @@ srcd=$(cd $(dirname "$0") && pwd)
 
 bn=$(basename "$0")
 
-echo "1..61"
+echo "1..62"
 
 # Test help
 ${BWRAP} --help > help.txt
@@ -565,5 +565,13 @@ if $BWRAP --setup-error-fd 8 --no-such-option -- true 8> setup-error 2>/dev/null
 fi
 assert_file_has_content setup-error 'no-such-option'
 echo "ok - --setup-error-fd carries the failure"
+
+# A launcher that forgot the command learns it, rather than reading the end
+# of file that means "started".
+if $BWRAP --setup-error-fd 8 --ro-bind / / 8> setup-error 2>/dev/null; then
+    assert_not_reached missing command accepted
+fi
+assert_file_has_content setup-error 'non-empty command'
+echo "ok - --setup-error-fd reports a missing command"
 
 echo "ok - End of test"
