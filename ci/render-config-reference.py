@@ -66,6 +66,9 @@ COMMAND [ARG ...]`), from a single YAML file (`bwrap config.yml`), or as a
 Python mapping (`bwrap.spawn_config(mapping)`). These forms use the same
 sandbox operations. Bubblewrap does not expand shell syntax in argument
 vectors. To run a shell expression, explicitly invoke a shell with `-c`.
+`bwrap --check FILE` runs the same reader, catalog and source validation on a
+YAML file and exits without starting anything, for a launcher that wants a
+document's static refusals before it reserves resources.
 
 ## Mapping fields
 

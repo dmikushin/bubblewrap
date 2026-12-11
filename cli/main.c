@@ -37,6 +37,47 @@ is_config_path (const char *arg)
          (strcmp (suffix, ".yml") == 0 || strcmp (suffix, ".yaml") == 0);
 }
 
+/* --check: parse the named document through the same reader, catalog and
+ * source validation a launch uses, and stop there. Nothing of the document
+ * is applied to the host and nothing is started, so a document a launch would
+ * refuse for a static reason is refused here with the same message. */
+static int
+check_config (const char *program_name, const char *path, char **error)
+{
+  bwrap_options *document = bwrap_options_new ();
+  BwrapSourceOptions source = { 0 };
+  int status = -1;
+
+  bwrap_options_set_program_name (document, program_name, NULL);
+
+  if (bwrap_parse_yaml_config (document, &source, path, error) != 0)
+    goto out;
+
+  if (!bwrap_options_has_command (document))
+    {
+      fprintf (stderr, "bwrap: Configuration requires a non-empty command\n");
+      goto out;
+    }
+
+  /* An image source is checked, never resolved: --check must not contact
+   * Docker. A build without Docker support would refuse it at launch, so the
+   * check refuses it with the launch's message. */
+#ifndef BWRAP_DOCKER
+  if (bwrap_source_docker_image (&source) != NULL)
+    {
+      fprintf (stderr, "bwrap: --from docker://REF requires Docker support, which was not built in\n");
+      goto out;
+    }
+#endif
+
+  status = 0;
+
+out:
+  bwrap_source_options_clear (&source);
+  bwrap_options_free (document);
+  return status;
+}
+
 int
 main (int argc, char **argv)
 {
@@ -67,6 +108,21 @@ main (int argc, char **argv)
 
   if (parsed != 0)
     goto out;
+
+  if (bwrap_options_check_requested (opts))
+    {
+      if (elevated)
+        {
+          fprintf (stderr, "bwrap: YAML configuration is not available when bwrap runs with elevated privileges\n");
+          goto out;
+        }
+
+      if (check_config (argv[0], bwrap_options_check_path (opts), &error) != 0)
+        goto out;
+
+      status = 0;
+      goto out;
+    }
 
   if (bwrap_options_version_requested (opts))
     {

@@ -459,6 +459,7 @@ if(BWRAP_TESTS)
     set_tests_properties(test-docker-image PROPERTIES SKIP_RETURN_CODE 77)
   endif()
   set(script_tests
+    test-config-check.sh
     test-run.sh
     test-seccomp.py
     test-specifying-pidns.sh

@@ -3,6 +3,7 @@
 BWRAP_OPTION(HELP, "--help", 0, "", CONTROL, "Print help and exit")
 BWRAP_OPTION(VERSION, "--version", 0, "", CONTROL, "Print version")
 BWRAP_OPTION(ARGS, "--args", 1, "FD", CONTROL, "Parse nul-separated arguments from the given file descriptor. This option can be used multiple times to parse options from multiple sources.")
+BWRAP_OPTION(CHECK, "--check", 1, "FILE", CONTROL, "Parse and validate the YAML configuration in FILE and exit without starting anything. This is the same reader, option catalog and source validation a launch performs; a Docker image source is validated but not resolved, and no other external resource is contacted. Exit status 0 means the document passed every static check before a sandbox would be created.")
 BWRAP_OPTION(UNSHARE_ALL, "--unshare-all", 0, "", OPERATION, "Unshare all possible namespaces. Currently equivalent with: --unshare-user-try --unshare-ipc --unshare-pid --unshare-net --unshare-uts --unshare-cgroup-try")
 BWRAP_OPTION(SHARE_NET, "--share-net", 0, "", OPERATION, "Retain the network namespace, overriding earlier --unshare-all or --unshare-net. A later option can unshare it again.")
 BWRAP_OPTION(UNSHARE_USER, "--unshare-user", 0, "", OPERATION, "Create a new user namespace")

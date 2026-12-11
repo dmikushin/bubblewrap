@@ -186,6 +186,8 @@ struct bwrap_options
 
   bool help_requested;
   bool version_requested;
+  bool check_requested;
+  char *check_path; /* owned, the document --check names */
 
   bwrap_warn_fn warn_handler;
   void         *warn_user_data;

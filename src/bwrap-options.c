@@ -313,6 +313,8 @@ bwrap_options_free (bwrap_options *opts)
   opts->n_layers = 0;
   free (opts->writable_dir);
   opts->writable_dir = NULL;
+  free (opts->check_path);
+  opts->check_path = NULL;
 
   for (op = opts->ops; op != NULL; )
     {
@@ -384,7 +386,9 @@ void
 bwrap_print_usage (FILE       *out,
                    const char *program_name)
 {
-  fprintf (out, "usage: %s [OPTIONS...] [--] COMMAND [ARGS...]\n\n",
+  fprintf (out, "usage: %s [OPTIONS...] [--] COMMAND [ARGS...]\n"
+                "       %s --check FILE\n\n",
+           program_name ? program_name : "bwrap",
            program_name ? program_name : "bwrap");
 
   size_t i;
@@ -415,6 +419,18 @@ bool
 bwrap_options_has_command (const bwrap_options *opts)
 {
   return opts->command_argc > 0;
+}
+
+bool
+bwrap_options_check_requested (const bwrap_options *opts)
+{
+  return opts->check_requested;
+}
+
+const char *
+bwrap_options_check_path (const bwrap_options *opts)
+{
+  return opts->check_path;
 }
 
 /* Appends a new zero-filled item to a singly linked list */
@@ -1407,6 +1423,8 @@ parse_args_recurse (bwrap_options  *opts,
         return set_error (error, "Configuration does not support %s", arg);
       if (id == OPTION_ARGS && in_file)
         return set_error (error, "--args not supported in arguments file");
+      if (id == OPTION_CHECK && in_file)
+        return set_error (error, "--check not supported in arguments file");
       if (definition != NULL && definition->scope != CONFIG_SOURCE && argc <= consumed)
         {
           if (consumed == 2)
@@ -1425,6 +1443,16 @@ parse_args_recurse (bwrap_options  *opts,
           return 0;
         case OPTION_VERSION:
           opts->version_requested = TRUE;
+          *argcp = 0;
+          *argvp = argv;
+          return 0;
+        case OPTION_CHECK:
+          /* --check names the document in place of a command line, so the
+           * invocation ends there: anything after the file is a mistake. */
+          if (argc != 1 + consumed)
+            return set_error (error, "%s takes exactly one file", arg);
+          opts->check_requested = TRUE;
+          opts->check_path = xstrdup (argv[1]);
           *argcp = 0;
           *argvp = argv;
           return 0;
@@ -1786,7 +1814,7 @@ bwrap_options_parse_argv (bwrap_options    *opts,
                           &total_parsed_argc, error) != 0)
     return -1;
 
-  if (opts->help_requested || opts->version_requested)
+  if (opts->help_requested || opts->version_requested || opts->check_requested)
     return 0;
 
   /* Embedders can parse just the options and supply the command later. */

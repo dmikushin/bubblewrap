@@ -193,10 +193,16 @@ BWRAP_API int bwrap_options_set_base_env (bwrap_options     *opts,
                                           size_t             n_entries,
                                           char             **error);
 
-/* Whether --help or --version was seen while parsing */
+/* Whether --help, --version or --check was seen while parsing */
 BWRAP_API bool bwrap_options_help_requested (const bwrap_options *opts);
 BWRAP_API bool bwrap_options_version_requested (const bwrap_options *opts);
 BWRAP_API bool bwrap_options_has_command (const bwrap_options *opts);
+
+/* Whether --check FILE was seen, and the FILE it names. The caller validates
+ * that document instead of starting a sandbox; parsing stops at --check, as
+ * it does at --help and --version. */
+BWRAP_API bool bwrap_options_check_requested (const bwrap_options *opts);
+BWRAP_API const char *bwrap_options_check_path (const bwrap_options *opts);
 
 /* Namespaces and identity */
 BWRAP_API int bwrap_options_unshare (bwrap_options *opts,

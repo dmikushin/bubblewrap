@@ -8,6 +8,9 @@ COMMAND [ARG ...]`), from a single YAML file (`bwrap config.yml`), or as a
 Python mapping (`bwrap.spawn_config(mapping)`). These forms use the same
 sandbox operations. Bubblewrap does not expand shell syntax in argument
 vectors. To run a shell expression, explicitly invoke a shell with `-c`.
+`bwrap --check FILE` runs the same reader, catalog and source validation on a
+YAML file and exits without starting anything, for a launcher that wants a
+document's static refusals before it reserves resources.
 
 ## Mapping fields
 
@@ -93,6 +96,7 @@ These control invocation, not the sandbox configuration. They are not entries in
 - `--help`: Print help and exit
 - `--version`: Print version
 - `--args FD`: Parse nul-separated arguments from the given file descriptor. This option can be used multiple times to parse options from multiple sources.
+- `--check FILE`: Parse and validate the YAML configuration in FILE and exit without starting anything. This is the same reader, option catalog and source validation a launch performs; a Docker image source is validated but not resolved, and no other external resource is contacted. Exit status 0 means the document passed every static check before a sandbox would be created.
 
 ## Processing, defaults, and resource requirements
 
