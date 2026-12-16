@@ -61,16 +61,17 @@ mkdir -p "$HOSTDIR/dir"
 echo bound > "$HOSTDIR/dir/marker"
 echo file > "$HOSTDIR/file"
 HOMEDIR=/home/$(id -un)/.claude
-expected_libexec=$(docker run --rm --entrypoint /bin/sh "$IMAGE" -c "PATH=$PATH_IN_IMAGE ls /usr/libexec")
+# An image may have no /usr/libexec at all (ubuntu:20.04), or an empty one.
+expected_libexec=$(docker run --rm --entrypoint /bin/sh "$IMAGE" -c "PATH=$PATH_IN_IMAGE; ls -A /usr/libexec 2>/dev/null || true")
 binds=$("$BWRAP" --from "docker://$IMAGE" \
           --ro-bind "$HOSTDIR/dir" /usr/libexec/bwrap-test \
           --bind "$HOSTDIR/dir" /run/bwrap-test \
           --bind "$HOSTDIR/dir" "$HOMEDIR" \
           --ro-bind "$HOSTDIR/file" /etc/bwrap-test-file \
-          -- /bin/sh -c "PATH=$PATH_IN_IMAGE; cat /usr/libexec/bwrap-test/marker /run/bwrap-test/marker '$HOMEDIR/marker' /etc/bwrap-test-file; echo ---; ls /usr/libexec" 2>&1 || true)
+          -- /bin/sh -c "PATH=$PATH_IN_IMAGE; cat /usr/libexec/bwrap-test/marker /run/bwrap-test/marker '$HOMEDIR/marker' /etc/bwrap-test-file; echo ---; ls -A /usr/libexec" 2>&1 || true)
 rm -rf "$HOSTDIR"
-expected_binds=$(printf 'bound\nbound\nbound\nfile\n---\n'; printf '%s\nbwrap-test\n' "$expected_libexec" | sort)
-actual_binds=$(printf '%s\n' "$binds" | sed -n '1,5p'; printf '%s\n' "$binds" | sed '1,5d' | sort)
+expected_binds=$(printf 'bound\nbound\nbound\nfile\n---\n'; printf '%s\nbwrap-test\n' "$expected_libexec" | sed '/^$/d' | sort)
+actual_binds=$(printf '%s\n' "$binds" | sed -n '1,5p'; printf '%s\n' "$binds" | sed '1,5d' | sed '/^$/d' | sort)
 if [ "$expected_binds" != "$actual_binds" ]; then
     echo "not ok - host paths cannot be bound under the image's directories"
     echo "expected:"; printf '%s\n' "$expected_binds"
@@ -90,6 +91,54 @@ if [ "$owner" != "$(printf '%s\ncreated' "$(id -u)")" ]; then
 fi
 
 echo "ok - the image's root is the caller in the sandbox"
+
+# Neither side of the broker conversation waits for the other without a
+# deadline, and no broker container outlives it. The shim makes bwrap fail
+# its side: no user namespace (EPERM, as on a host that forbids them), or
+# no namespace sent at all (as a bwrap older than the broker).
+brokers() {
+    docker ps -aq --filter label=bwrap-docker-broker | wc -l
+}
+if [ -n "${BWRAP_TEST_SHIM_LIBRARY:-}" ]; then
+    before=$(brokers)
+    started=$(date +%s)
+    refused=$(BWRAP_TEST_SHIM=no-userns LD_PRELOAD="$BWRAP_TEST_SHIM_LIBRARY" \
+        timeout 60 "$BWRAP" --from "docker://$IMAGE" -- /bin/true 2>&1 || true)
+    took=$(( $(date +%s) - started ))
+    case "$refused" in
+        *"creating the user namespace that idmaps the image layers failed: Operation not permitted"*) ;;
+        *)
+            echo "not ok - a bwrap without a user namespace does not say so"
+            echo "actual ($took s): $refused"
+            exit 1
+            ;;
+    esac
+    if [ "$took" -ge 20 ] || [ "$(brokers)" != "$before" ]; then
+        echo "not ok - a bwrap without a user namespace left the broker waiting ($took s, $(brokers) broker containers, $before before)"
+        exit 1
+    fi
+    echo "ok - a bwrap without a user namespace says why at once, and the broker is gone"
+
+    started=$(date +%s)
+    silent=$(BWRAP_TEST_SHIM=silent LD_PRELOAD="$BWRAP_TEST_SHIM_LIBRARY" \
+        timeout 120 "$BWRAP" --from "docker://$IMAGE" -- /bin/true 2>&1 || true)
+    took=$(( $(date +%s) - started ))
+    case "$silent" in
+        *"the broker closed the connection without sending the layers"*"sent nothing within the deadline"*) ;;
+        *)
+            echo "not ok - a broker that gets no namespace does not give up with a reason"
+            echo "actual ($took s): $silent"
+            exit 1
+            ;;
+    esac
+    if [ "$took" -ge 100 ] || [ "$(brokers)" != "$before" ]; then
+        echo "not ok - a broker that gets no namespace was left behind ($took s, $(brokers) broker containers, $before before)"
+        exit 1
+    fi
+    echo "ok - a broker that gets no namespace gives up within its deadline, and is gone"
+else
+    echo "SKIP: BWRAP_TEST_SHIM_LIBRARY is not set, the broker conversation failures are not exercised"
+fi
 
 # An image that was not pulled: its layers carry no image reference, and a
 # tag that has moved must not boot the layers of the image it used to point

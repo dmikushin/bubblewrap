@@ -36,7 +36,11 @@
 #include <sys/mount.h>
 #include <sys/un.h>
 #include <sys/syscall.h>
+#include <sys/ioctl.h>
+#include <sched.h>
 #include <unistd.h>
+
+#include "bwrap-docker-protocol.h"
 
 /* open_tree(2) has a glibc wrapper and <sys/mount.h> constants only since
  * glibc 2.36; the syscall is Linux 5.2. Called directly, the broker builds
@@ -57,7 +61,17 @@
 #ifndef AT_EMPTY_PATH
 #define AT_EMPTY_PATH 0x1000
 #endif
+#define BROKER_MOUNT_ATTR_RDONLY 0x00000001
 #define BROKER_MOUNT_ATTR_IDMAP 0x00100000
+#ifndef MOVE_MOUNT_F_EMPTY_PATH
+#define MOVE_MOUNT_F_EMPTY_PATH 0x00000004
+#endif
+#ifndef SYS_move_mount
+#define SYS_move_mount 429
+#endif
+#ifndef NS_GET_NSTYPE
+#define NS_GET_NSTYPE _IO (0xb7, 0x3)
+#endif
 
 struct broker_mount_attr
 {
@@ -678,8 +692,8 @@ main (int argc, char **argv)
   Meta meta;
   struct sockaddr_un address;
   int sock;
-  const Record *chain[512];
-  const Record *chain_ids[512];
+  const Record *chain[BWRAP_DOCKER_MAX_LAYERS];
+  const Record *chain_ids[BWRAP_DOCKER_MAX_LAYERS];
   size_t chain_length = 0;
   size_t i;
   int attempt;
@@ -687,16 +701,8 @@ main (int argc, char **argv)
   int meta_failed = 0;
   size_t missing_layer = 0;
   char missing_chain_id[128] = "";
-  int fds[512];
+  int fds[BWRAP_DOCKER_MAX_LAYERS];
   char path[PATH_MAX];
-  struct msghdr message;
-  struct iovec iov;
-  char payload[64];
-  union
-  {
-    char buf[CMSG_SPACE (sizeof (int) * 512)];
-    struct cmsghdr align;
-  } control;
 
   if (argc < 5)
     {
@@ -760,16 +766,17 @@ main (int argc, char **argv)
       find_snapshots_bucket (meta.root_pgid, 0, 0);
       fprintf (stderr, "broker: %zu snapshot records\n", n_records);
 
-      if (n_diff_ids == 0 || n_diff_ids > 512)
+      if (n_diff_ids == 0 || n_diff_ids > BWRAP_DOCKER_MAX_LAYERS)
         {
-          fprintf (stderr, "broker: %zu diff ids were given\n", n_diff_ids);
+          fprintf (stderr, "broker: the image has %zu layers; between 1 and %d are supported\n",
+                   n_diff_ids, BWRAP_DOCKER_MAX_LAYERS);
           return 2;
         }
 
       chain_length = 0;
       snprintf (chain_id, sizeof (chain_id), "%s", argv[4]);
 
-      for (layer = 0; layer < n_diff_ids && chain_length < 512; layer++)
+      for (layer = 0; layer < n_diff_ids && chain_length < BWRAP_DOCKER_MAX_LAYERS; layer++)
         {
           const char *diff_id = argv[4 + layer];
           const Record *record = NULL;
@@ -870,7 +877,7 @@ main (int argc, char **argv)
       fprintf (stderr, "broker: layer %zu is %s (snapshot %s)\n", i, path, chain[i]->key);
     }
 
-  sock = socket (AF_UNIX, SOCK_STREAM, 0);
+  sock = socket (AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
   if (sock < 0)
     {
       fprintf (stderr, "socket: %s\n", strerror (errno));
@@ -887,85 +894,142 @@ main (int argc, char **argv)
       return 1;
     }
 
-  /* The caller sends a user namespace mapping root to itself; idmapped with
-   * it, what the image owns as root is the caller's in the sandbox, so the
-   * sandbox can add mount points anywhere in the image. Only a process
-   * privileged over the layers' file system can idmap them, which the
-   * broker is and the caller is not. */
+  /* The caller sends a user namespace mapping root to itself, or says why
+   * it has none; it is waited for within a deadline only, so the broker -
+   * and its container - never outlive a caller that went away or that
+   * speaks an older protocol. */
   {
-    int userns = -1;
-    struct cmsghdr *cmsg;
-    ssize_t received;
+    char line[512];
+    int received[BWRAP_DOCKER_MAX_LAYERS];
+    size_t n_received = 0;
+    int userns;
+    int type;
 
-    memset (&message, 0, sizeof (message));
-    iov.iov_base = payload;
-    iov.iov_len = sizeof (payload) - 1;
-    message.msg_iov = &iov;
-    message.msg_iovlen = 1;
-    message.msg_control = control.buf;
-    message.msg_controllen = CMSG_SPACE (sizeof (int));
-
-    received = recvmsg (sock, &message, MSG_CMSG_CLOEXEC);
-    if (received < 0)
+    if (bwrap_docker_recv_line (sock, line, sizeof (line), received,
+                                BWRAP_DOCKER_MAX_LAYERS, &n_received,
+                                BWRAP_DOCKER_PEER_TIMEOUT_MS) != 0)
       {
-        fprintf (stderr, "broker: receiving the idmapping namespace: %s\n", strerror (errno));
+        int saved = errno;
+
+        fprintf (stderr, "broker: no idmapping namespace from the caller: %s\n",
+                 saved == ETIMEDOUT ? "it sent nothing within the deadline "
+                                      "(a bwrap older than this broker?)"
+                 : saved == ENODATA ? "it closed the connection"
+                 : strerror (saved));
         return 1;
       }
-    payload[received] = '\0';
-    cmsg = CMSG_FIRSTHDR (&message);
-    if (strcmp (payload, "userns\n") != 0 || cmsg == NULL ||
-        cmsg->cmsg_level != SOL_SOCKET || cmsg->cmsg_type != SCM_RIGHTS ||
-        cmsg->cmsg_len != CMSG_LEN (sizeof (int)))
+
+    if (strncmp (line, "error ", 6) == 0)
       {
-        fprintf (stderr, "broker: the caller did not send the idmapping namespace\n");
+        fprintf (stderr, "broker: the caller has no idmapping namespace: %s\n", line + 6);
         return 1;
       }
-    memcpy (&userns, CMSG_DATA (cmsg), sizeof (int));
 
+    if (strcmp (line, "userns") != 0 || n_received != 1)
+      {
+        fprintf (stderr, "broker: the caller sent \"%s\" with %zu descriptors, "
+                 "not a user namespace\n", line, n_received);
+        return 1;
+      }
+    userns = received[0];
+
+    type = ioctl (userns, NS_GET_NSTYPE);
+    if (type != CLONE_NEWUSER)
+      {
+        fprintf (stderr, "broker: the descriptor the caller sent is not a user namespace (%s)\n",
+                 type < 0 ? strerror (errno) : "another kind of namespace");
+        return 1;
+      }
+
+    /* Idmapped with it, what the image owns as root is the caller's in
+     * the sandbox, so the sandbox can add mount points anywhere in the
+     * image. The layers are made read-only in the same step, explicitly
+     * rather than by the snapshot directory's bind, because the next step
+     * locks exactly that flag. */
     for (i = 0; i < chain_length; i++)
       {
         struct broker_mount_attr attr;
 
         memset (&attr, 0, sizeof (attr));
-        attr.attr_set = BROKER_MOUNT_ATTR_IDMAP;
+        attr.attr_set = BROKER_MOUNT_ATTR_IDMAP | BROKER_MOUNT_ATTR_RDONLY;
         attr.userns_fd = (uint64_t) userns;
         if (syscall (SYS_mount_setattr, fds[i], "", AT_EMPTY_PATH, &attr, sizeof (attr)) != 0)
           {
-            fprintf (stderr,
-                     "broker: idmapping layer %zu failed: %s; image roots need idmapped "
-                     "mounts (Linux 5.19 or later, and a file system that supports them "
-                     "for the containerd snapshots)\n",
-                     i, strerror (errno));
+            int saved = errno;
+
+            fprintf (stderr, "broker: idmapping layer %zu failed: %s%s\n", i, strerror (saved),
+                     saved == ENOSYS ? " (mount_setattr needs Linux 5.12)"
+                     : saved == EINVAL ? " (the file system of the containerd snapshots does "
+                                         "not support idmapped mounts, or the kernel is too old)"
+                     : "");
             return 1;
           }
       }
+
+    /* The descriptors must not let anyone make the layers writable: an
+     * idmapped layer remounted read-write would write into the snapshot
+     * store as root, for every container that shares it. A mount is
+     * locked read-only only when it is copied into a mount namespace that
+     * belongs to a less privileged user namespace, so the layers are
+     * attached here, copied into a new mount namespace owned by the
+     * caller's user namespace, and cloned from there. The clones keep the
+     * lock (MNT_LOCK_READONLY): nobody who receives them can clear the
+     * flag, by remount or by mount_setattr. */
+    if (mkdir ("/bwrap-layers", 0700) != 0 && errno != EEXIST)
+      {
+        fprintf (stderr, "broker: mkdir /bwrap-layers: %s\n", strerror (errno));
+        return 1;
+      }
+    if (mount ("tmpfs", "/bwrap-layers", "tmpfs", MS_NOSUID | MS_NODEV, "mode=0700") != 0 ||
+        mount (NULL, "/bwrap-layers", NULL, MS_PRIVATE, NULL) != 0)
+      {
+        fprintf (stderr, "broker: preparing /bwrap-layers: %s\n", strerror (errno));
+        return 1;
+      }
+
+    for (i = 0; i < chain_length; i++)
+      {
+        snprintf (path, sizeof (path), "/bwrap-layers/%zu", i);
+        if (mkdir (path, 0700) != 0 ||
+            syscall (SYS_move_mount, fds[i], "", AT_FDCWD, path, MOVE_MOUNT_F_EMPTY_PATH) != 0)
+          {
+            fprintf (stderr, "broker: attaching layer %zu at %s: %s\n", i, path, strerror (errno));
+            return 1;
+          }
+        close (fds[i]);
+        fds[i] = -1;
+      }
+
+    if (setns (userns, CLONE_NEWUSER) != 0 || unshare (CLONE_NEWNS) != 0)
+      {
+        fprintf (stderr, "broker: entering the caller's user namespace to lock the layers: %s\n",
+                 strerror (errno));
+        return 1;
+      }
     close (userns);
+
+    for (i = 0; i < chain_length; i++)
+      {
+        snprintf (path, sizeof (path), "/bwrap-layers/%zu", i);
+        fds[i] = syscall (SYS_open_tree, AT_FDCWD, path, OPEN_TREE_CLONE | OPEN_TREE_CLOEXEC);
+        if (fds[i] < 0)
+          {
+            fprintf (stderr, "broker: cloning the locked layer %zu: %s\n", i, strerror (errno));
+            return 1;
+          }
+      }
   }
-
-  snprintf (payload, sizeof (payload), "idmapped %zu\n", chain_length);
-
-  memset (&message, 0, sizeof (message));
-  iov.iov_base = payload;
-  iov.iov_len = strlen (payload);
-  message.msg_iov = &iov;
-  message.msg_iovlen = 1;
-  message.msg_control = control.buf;
-  message.msg_controllen = CMSG_SPACE (sizeof (int) * chain_length);
 
   {
-    struct cmsghdr *cmsg = CMSG_FIRSTHDR (&message);
+    char line[64];
 
-    cmsg->cmsg_level = SOL_SOCKET;
-    cmsg->cmsg_type = SCM_RIGHTS;
-    cmsg->cmsg_len = CMSG_LEN (sizeof (int) * chain_length);
-    memcpy (CMSG_DATA (cmsg), fds, sizeof (int) * chain_length);
+    snprintf (line, sizeof (line), "idmapped %zu\n", chain_length);
+    if (bwrap_docker_send_line (sock, line, fds, chain_length) != 0)
+      {
+        fprintf (stderr, "broker: sending the layers: %s\n", strerror (errno));
+        return 1;
+      }
   }
-
-  if (sendmsg (sock, &message, 0) < 0)
-    {
-      fprintf (stderr, "sendmsg: %s\n", strerror (errno));
-      return 1;
-    }
 
   close (sock);
   fprintf (stderr, "broker: sent %zu descriptors\n", chain_length);

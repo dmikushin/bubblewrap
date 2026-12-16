@@ -465,10 +465,27 @@ if(BWRAP_TESTS)
   endif()
 
   if(TARGET bwrap_docker)
+    # Preloaded into bwrap to make its side of the broker conversation fail.
+    add_library(test-docker-shim MODULE tests/docker-shim.c)
+    target_link_libraries(test-docker-shim PRIVATE ${CMAKE_DL_LIBS})
     add_test(NAME test-docker-image
       COMMAND ${CMAKE_CURRENT_SOURCE_DIR}/tests/test-docker-image.sh
               $<TARGET_FILE:bwrap>)
-    set_tests_properties(test-docker-image PROPERTIES SKIP_RETURN_CODE 77)
+    set_tests_properties(test-docker-image PROPERTIES SKIP_RETURN_CODE 77
+      ENVIRONMENT "BWRAP_TEST_SHIM_LIBRARY=$<TARGET_FILE:test-docker-shim>")
+
+    # The layer mounts the broker hands out must stay read-only for whoever
+    # holds them: they are the host's containerd snapshot store.
+    add_executable(test-docker-layer-lock tests/test-docker-layer-lock.c)
+    target_link_libraries(test-docker-layer-lock PRIVATE bwrap_docker)
+    target_include_directories(test-docker-layer-lock PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
+    target_compile_options(test-docker-layer-lock PRIVATE ${BWRAP_WARNINGS})
+    set_target_properties(test-docker-layer-lock PROPERTIES
+      RUNTIME_OUTPUT_DIRECTORY ${CMAKE_CURRENT_BINARY_DIR}/tests)
+    add_test(NAME test-docker-layer-lock
+      COMMAND sh -c "exec \"$1\" \"\${BWRAP_TEST_IMAGE:-ubuntu:24.04}\""
+              test-docker-layer-lock $<TARGET_FILE:test-docker-layer-lock>)
+    set_tests_properties(test-docker-layer-lock PROPERTIES SKIP_RETURN_CODE 77)
   endif()
   set(script_tests
     test-config-check.sh

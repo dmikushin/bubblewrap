@@ -40,13 +40,13 @@
 #include <unistd.h>
 
 #include "bwrap-docker.h"
+#include "bwrap-docker-protocol.h"
 #include "utils.h"
 
 #define DOCKER_SOCKET_DEFAULT "/var/run/docker.sock"
 #define SNAPSHOTTER_DEFAULT \
   "/var/lib/containerd/io.containerd.snapshotter.v1.overlayfs"
 #define BROKER_TIMEOUT_MS 120000
-#define MAX_IMAGE_LAYERS 128
 
 #ifndef BWRAP_DOCKER_BROKER_BUILD_PATH
 #define BWRAP_DOCKER_BROKER_BUILD_PATH ""
@@ -80,7 +80,7 @@ bwrap_docker_source_apply (const BwrapSourceOptions *source,
                            bwrap_options *opts, char **error)
 {
   const char *image;
-  int layer_fds[MAX_IMAGE_LAYERS];
+  int layer_fds[BWRAP_DOCKER_MAX_LAYERS];
   size_t n_layers = 0;
   size_t i;
   int status;
@@ -96,7 +96,7 @@ bwrap_docker_source_apply (const BwrapSourceOptions *source,
     return set_error (error, "--from docker://REF is not available when bwrap runs with elevated privileges (it is installed setuid)");
 
   if (bwrap_docker_apply_image_env (image, opts, error) != 0 ||
-      bwrap_docker_resolve_layers (image, layer_fds, MAX_IMAGE_LAYERS,
+      bwrap_docker_resolve_layers (image, layer_fds, BWRAP_DOCKER_MAX_LAYERS,
                                    &n_layers, error) != 0)
     return -2;
 
@@ -714,6 +714,7 @@ make_idmap_userns (char **error)
   uid_t uid = geteuid ();
   gid_t gid = getegid ();
   int ns = -1;
+  int unshared = 0;
   int status;
 
   if (pipe2 (ready, O_CLOEXEC) != 0 || pipe2 (hold, O_CLOEXEC) != 0)
@@ -731,11 +732,11 @@ make_idmap_userns (char **error)
 
   if (child == 0)
     {
-      char result = unshare (CLONE_NEWUSER) == 0 ? 'y' : 'n';
+      int result = unshare (CLONE_NEWUSER) == 0 ? 0 : errno;
 
       close (ready[0]);
       close (hold[1]);
-      if (write (ready[1], &result, 1) != 1)
+      if (write (ready[1], &result, sizeof (result)) != (ssize_t) sizeof (result))
         _exit (1);
       /* Lives until the parent has opened the namespace. */
       while (read (hold[0], &byte, 1) < 0 && errno == EINTR)
@@ -748,10 +749,19 @@ make_idmap_userns (char **error)
   close (hold[0]);
   hold[0] = -1;
 
-  if (read (ready[0], &byte, 1) != 1 || byte != 'y')
+  {
+    ssize_t n;
+
+    while ((n = read (ready[0], &unshared, sizeof (unshared))) < 0 && errno == EINTR)
+      ;
+    if (n != (ssize_t) sizeof (unshared))
+      unshared = ECHILD;
+  }
+
+  if (unshared != 0)
     {
-      set_error (error, "creating the user namespace that idmaps the image layers failed "
-                 "(unprivileged user namespaces are needed for image roots)");
+      set_error (error, "creating the user namespace that idmaps the image layers failed: %s "
+                 "(image roots need unprivileged user namespaces)", strerror (unshared));
     }
   else
     {
@@ -798,47 +808,41 @@ out:
   return ns;
 }
 
-/* Gives the broker the namespace to idmap the layers with. */
+/* Gives the broker the namespace to idmap the layers with, or tells it why
+ * there is none: the broker waits for one or the other, never for nothing.
+ * Returns 0 when the namespace was sent, -1 when there was none (the
+ * broker was told), -2 when it could not be sent. */
 static int
 send_idmap_userns (int     connection,
                    char  **error)
 {
-  union
-  {
-    char buf[CMSG_SPACE (sizeof (int))];
-    struct cmsghdr align;
-  } control;
-  struct msghdr message;
-  struct iovec iov;
-  struct cmsghdr *cmsg;
-  char payload[] = "userns\n";
   int ns = make_idmap_userns (error);
-  ssize_t sent;
   int saved;
+  int rc;
 
   if (ns < 0)
-    return -1;
+    {
+      cleanup_free char *line =
+        xasprintf ("error %s\n", error != NULL && *error != NULL ? *error : "no namespace");
+      char *c;
 
-  memset (&message, 0, sizeof (message));
-  memset (&control, 0, sizeof (control));
-  iov.iov_base = payload;
-  iov.iov_len = strlen (payload);
-  message.msg_iov = &iov;
-  message.msg_iovlen = 1;
-  message.msg_control = control.buf;
-  message.msg_controllen = sizeof (control.buf);
-  cmsg = CMSG_FIRSTHDR (&message);
-  cmsg->cmsg_level = SOL_SOCKET;
-  cmsg->cmsg_type = SCM_RIGHTS;
-  cmsg->cmsg_len = CMSG_LEN (sizeof (int));
-  memcpy (CMSG_DATA (cmsg), &ns, sizeof (int));
+      /* One line: the reason's own newlines would end it early. */
+      for (c = line; c[1] != '\0'; c++)
+        if (*c == '\n')
+          *c = ' ';
+      (void) bwrap_docker_send_line (connection, line, NULL, 0);
+      return -1;
+    }
 
-  sent = sendmsg (connection, &message, MSG_NOSIGNAL);
+  rc = bwrap_docker_send_line (connection, "userns\n", &ns, 1);
   saved = errno;
   close (ns);
-  if (sent < 0)
-    return set_error (error, "sending the idmapping namespace to the broker failed: %s",
-                      strerror (saved));
+  if (rc != 0)
+    {
+      set_error (error, "sending the idmapping namespace to the broker failed: %s",
+                 strerror (saved));
+      return -2;
+    }
   return 0;
 }
 
@@ -855,15 +859,8 @@ receive_layers (int     listen_fd,
                 size_t *n_layers,
                 char  **error)
 {
-  union
-  {
-    char buf[CMSG_SPACE (sizeof (int) * 256)];
-    struct cmsghdr align;
-  } control;
-  struct msghdr message;
-  struct iovec iov;
-  char payload[64];
-  struct cmsghdr *cmsg;
+  char line[128];
+  size_t received = 0;
   size_t count;
   size_t i;
   int connection;
@@ -935,84 +932,65 @@ receive_layers (int     listen_fd,
       *socket_dir = NULL;
     }
 
-  /* A failure to send is reported only if the broker has no answer of
+  /* A failure to send is reported only if the broker has an answer of
    * its own: an older broker sends its layers without waiting for the
-   * namespace and closes, and its answer says more than the broken pipe. */
-  sent_userns = send_idmap_userns (connection, error) == 0;
+   * namespace and closes, and its answer says more than the broken pipe. A
+   * caller without a namespace has told the broker so and is done. */
+  switch (send_idmap_userns (connection, error))
+    {
+    case 0:
+      sent_userns = 1;
+      break;
+    case -2:
+      sent_userns = 0;
+      break;
+    default:
+      close (connection);
+      return -1;
+    }
 
-  memset (&message, 0, sizeof (message));
-  iov.iov_base = payload;
-  iov.iov_len = sizeof (payload) - 1;
-  message.msg_iov = &iov;
-  message.msg_iovlen = 1;
-  message.msg_control = control.buf;
-  message.msg_controllen = sizeof (control.buf);
+  if (bwrap_docker_recv_line (connection, line, sizeof (line), layer_fds, max_layers,
+                              &received, BROKER_TIMEOUT_MS) != 0)
+    {
+      int saved = errno;
 
-  {
-    ssize_t received = recvmsg (connection, &message, MSG_CMSG_CLOEXEC);
-    int saved = errno;
-
-    if (received < 0)
-      {
-        close (connection);
-        if (!sent_userns)
-          return -1;
-        return set_error (error, "receiving the layers failed: %s", strerror (saved));
-      }
-    payload[(size_t) received < sizeof (payload) ? (size_t) received : sizeof (payload) - 1] = '\0';
-  }
+      close (connection);
+      if (!sent_userns)
+        return -1;
+      if (saved == ETIMEDOUT)
+        return set_error (error, "the broker sent no layers within %d seconds",
+                          BROKER_TIMEOUT_MS / 1000);
+      if (saved == ENODATA || saved == ECONNRESET)
+        return set_error (error, "the broker closed the connection without sending the layers");
+      if (saved == E2BIG)
+        return set_error (error, "the broker sent more than %zu layers", max_layers);
+      return set_error (error, "receiving the layers failed: %s", strerror (saved));
+    }
+  close (connection);
 
   /* A broker that does not idmap the layers would boot a root whose
    * directories the sandbox cannot add mount points to; one installed
    * beside an older bwrap answers with a bare count. */
-  if (!sent_userns || strncmp (payload, "idmapped ", 9) != 0)
+  if (strncmp (line, "idmapped ", 9) != 0)
     {
-      cmsg = CMSG_FIRSTHDR (&message);
-      if (cmsg != NULL && cmsg->cmsg_level == SOL_SOCKET && cmsg->cmsg_type == SCM_RIGHTS)
-        for (i = 0; i < (size_t) (cmsg->cmsg_len - CMSG_LEN (0)) / sizeof (int); i++)
-          {
-            int extra;
+      for (i = 0; i < received; i++)
+        close (layer_fds[i]);
+      if (line[0] >= '0' && line[0] <= '9')
+        return set_error (error, "the broker did not idmap the layers (it answered \"%s\"); "
+                          "it is older than this bwrap, install the matching bwrap-docker-broker",
+                          line);
+      return set_error (error, "the broker answered \"%s\" instead of the layers", line);
+    }
 
-            memcpy (&extra, (char *) CMSG_DATA (cmsg) + i * sizeof (int), sizeof (int));
-            close (extra);
-          }
-      close (connection);
-      if (payload[0] == '\0')
-        return sent_userns ? set_error (error, "the broker sent no layers") : -1;
-      if (!sent_userns && strncmp (payload, "idmapped ", 9) == 0)
+  count = (size_t) strtoul (line + 9, NULL, 10);
+  if (!sent_userns || count == 0 || count != received)
+    {
+      for (i = 0; i < received; i++)
+        close (layer_fds[i]);
+      if (!sent_userns)
         return -1;
-      return set_error (error, "the broker did not idmap the layers (it answered \"%.*s\"); "
-                        "it is older than this bwrap, install the matching bwrap-docker-broker",
-                        (int) strcspn (payload, "\n"), payload);
-    }
-
-  count = (size_t) strtoul (payload + 9, NULL, 10);
-
-  if (count == 0 || count > max_layers)
-    {
-      close (connection);
-      return set_error (error, "the broker sent %zu layers, at most %zu are supported",
-                        count, max_layers);
-    }
-
-  cmsg = CMSG_FIRSTHDR (&message);
-  if (cmsg == NULL || cmsg->cmsg_level != SOL_SOCKET || cmsg->cmsg_type != SCM_RIGHTS ||
-      (size_t) (cmsg->cmsg_len - CMSG_LEN (0)) < count * sizeof (int))
-    {
-      close (connection);
-      return set_error (error, "the broker did not send the layer descriptors");
-    }
-
-  memcpy (layer_fds, CMSG_DATA (cmsg), count * sizeof (int));
-  close (connection);
-
-  /* Any descriptor beyond the announced count is not ours to keep. */
-  for (i = count; i < (size_t) (cmsg->cmsg_len - CMSG_LEN (0)) / sizeof (int); i++)
-    {
-      int extra;
-
-      memcpy (&extra, (char *) CMSG_DATA (cmsg) + i * sizeof (int), sizeof (int));
-      close (extra);
+      return set_error (error, "the broker announced %zu layers and sent %zu descriptors",
+                        count, received);
     }
 
   *n_layers = count;
@@ -1765,6 +1743,9 @@ bwrap_docker_resolve_layers (const char *reference,
       static const char *const fixed_arguments[] = {
         "docker", "--host", NULL /* the socket we validated */,
         "run", "--rm", "--cap-add", "SYS_ADMIN",
+        /* Names the container as a broker, so that a test can tell none is
+         * left behind. */
+        "--label", "bwrap-docker-broker",
         /* The image may set a USER of its own, and the broker has to read a
          * root-only directory. */
         "--user", "0:0",
@@ -1785,10 +1766,10 @@ bwrap_docker_resolve_layers (const char *reference,
         argv[i] = (char *) fixed_arguments[i];
 
       argv[2] = host_argument;
-      argv[12] = mount_snapshotter;
-      argv[14] = mount_socket;
-      argv[16] = mount_broker;
-      argv[17] = (char *) reference;
+      argv[14] = mount_snapshotter;
+      argv[16] = mount_socket;
+      argv[18] = mount_broker;
+      argv[19] = (char *) reference;
 
       for (i = 0; i < n_diff_ids; i++)
         {
