@@ -52,11 +52,14 @@ extern "C" {
  * calls and free it once, but must set it back to NULL when it frees it
  * earlier. A function that succeeds leaves *error untouched.
  *
- * Nothing in this API exits or signals the calling process, with one
- * exception: when memory cannot be allocated, the library writes "Out of
+ * Apart from bwrap_engine_run(), whose errors are fatal (see there),
+ * nothing in this API exits or signals the calling process, with one
+ * exception: when the library's own allocation fails, it writes "Out of
  * memory" to stderr and calls _exit(1), as the bwrap tool does. Every
- * constructor and setter allocates, so allocation failure is never
- * reported as an error or a NULL return. */
+ * constructor and setter allocates this way, so a caller cannot rely on
+ * surviving allocation failure. Allocation failures inside libyaml or
+ * the Docker client are reported as ordinary errors, and a failure to
+ * format a message may leave *error unset on a -1 return. */
 typedef struct bwrap_options bwrap_options;
 
 /* Called for non-fatal diagnostics. The default handler writes
