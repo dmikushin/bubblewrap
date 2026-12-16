@@ -68,6 +68,9 @@ unset(CMAKE_REQUIRED_FLAGS)
 
 find_package(PkgConfig REQUIRED)
 pkg_check_modules(LIBCAP REQUIRED IMPORTED_TARGET libcap)
+# The configuration document reader (src/bwrap-config-document.c) is part of
+# libbwrap, so that a launcher parses a document with the reader bwrap uses.
+pkg_check_modules(LIBYAML REQUIRED IMPORTED_TARGET yaml-0.1)
 
 set(HAVE_SELINUX OFF)
 set(HAVE_SELINUX_2_3 OFF)
@@ -96,6 +99,7 @@ configure_file(config.h.in config.h @ONLY)
 # (for the self-contained command line tool) and as a shared one (for
 # embedders such as the Python module).
 add_library(bwrap_objects OBJECT
+  src/bwrap-config-document.c
   src/bwrap-engine.c
   src/bwrap-options.c
   src/bwrap-spawn.c
@@ -116,6 +120,7 @@ target_include_directories(bwrap_objects PUBLIC
 )
 target_compile_definitions(bwrap_objects PUBLIC _GNU_SOURCE)
 target_compile_options(bwrap_objects PRIVATE ${BWRAP_WARNINGS})
+target_link_libraries(bwrap_objects PRIVATE PkgConfig::LIBYAML)
 
 add_library(bwrap_static STATIC $<TARGET_OBJECTS:bwrap_objects>)
 add_library(bwrap_shared SHARED $<TARGET_OBJECTS:bwrap_objects>)
@@ -132,7 +137,7 @@ foreach(bwrap_library bwrap_static bwrap_shared)
     ${CMAKE_CURRENT_SOURCE_DIR}/src
   )
   target_compile_definitions(${bwrap_library} PUBLIC _GNU_SOURCE)
-  target_link_libraries(${bwrap_library} PUBLIC PkgConfig::LIBCAP)
+  target_link_libraries(${bwrap_library} PUBLIC PkgConfig::LIBCAP PkgConfig::LIBYAML)
   if(TARGET PkgConfig::SELINUX)
     target_link_libraries(${bwrap_library} PUBLIC PkgConfig::SELINUX)
   endif()
@@ -179,9 +184,8 @@ if(BWRAP_DOCKER)
   target_link_libraries(bwrap_docker PUBLIC bwrap_static)
 endif()
 
-pkg_check_modules(LIBYAML REQUIRED IMPORTED_TARGET yaml-0.1)
-add_executable(bwrap cli/main.c cli/config-yaml.c)
-target_link_libraries(bwrap PRIVATE bwrap_static PkgConfig::LIBYAML)
+add_executable(bwrap cli/main.c)
+target_link_libraries(bwrap PRIVATE bwrap_static)
 if(TARGET bwrap_docker)
   target_link_libraries(bwrap PRIVATE bwrap_docker)
   target_compile_definitions(bwrap PRIVATE BWRAP_DOCKER)

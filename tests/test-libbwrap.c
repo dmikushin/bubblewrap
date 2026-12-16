@@ -827,6 +827,296 @@ test_all_option_arguments_have_roles (void)
   check (missing == 0, "every expected option is in the catalog");
 }
 
+/* Parses text with a command rule and returns the refusal, or NULL when the
+ * document was accepted (and then freed). */
+static char *
+document_refusal (const char *text, unsigned flags)
+{
+  BwrapConfigDocument *doc = NULL;
+  char *error = NULL;
+
+  if (bwrap_config_document_parse (text, strlen (text), flags, &doc, &error) == 0)
+    {
+      bwrap_config_document_free (doc);
+      free (error);
+      return NULL;
+    }
+  if (error == NULL)
+    error = strdup ("(no message)");
+  return error;
+}
+
+static void
+check_refusal (const char *text, unsigned flags, const char *expected, const char *what)
+{
+  char *error = document_refusal (text, flags);
+
+  check (error != NULL && strstr (error, expected) != NULL, what);
+  if (error != NULL && strstr (error, expected) == NULL)
+    printf ("# refusal was: %s\n", error);
+  free (error);
+}
+
+static bool
+args_equal (const char *const *args, const char *const *expected)
+{
+  for (; *expected != NULL; args++, expected++)
+    if (*args == NULL || strcmp (*args, *expected) != 0)
+      return false;
+  return *args == NULL;
+}
+
+static void
+test_config_documents (void)
+{
+  static const char yaml[] =
+    "from: host\n"
+    "options:\n"
+    "  - ro-bind: [/usr, /usr]\n"
+    "  - setenv: [GREETING, 'hello world']\n"
+    "  - unshare-pid: []\n"
+    "command: [/bin/sh, -c, 'echo $GREETING']\n";
+  static const char json[] =
+    "{\"from\": \"docker://ubuntu:24.04\", \"writable\": \"/var/tmp/layer\","
+    " \"options\": [{\"bind\": [\"/srv\", \"/work\"]}, {\"chdir\": [\"/work\"]}]}";
+  static const char *const ro_bind_args[] = { "/usr", "/usr", NULL };
+  static const char *const setenv_args[] = { "GREETING", "hello world", NULL };
+  static const char *const no_args[] = { NULL };
+  static const char *const command_args[] = { "/bin/sh", "-c", "echo $GREETING", NULL };
+  static const char *const bind_args[] = { "/srv", "/work", NULL };
+  BwrapConfigDocument *doc = NULL;
+  char *error = NULL;
+
+  check (bwrap_config_document_parse (yaml, strlen (yaml), BWRAP_CONFIG_COMMAND_REQUIRED,
+                                      &doc, &error) == 0 && doc != NULL,
+         "a YAML document is parsed from a buffer");
+  if (doc != NULL)
+    {
+      check (strcmp (bwrap_config_document_from (doc), "host") == 0, "the source is kept");
+      check (bwrap_config_document_writable (doc) == NULL, "an absent writable layer is NULL");
+      check (bwrap_config_document_n_options (doc) == 3, "every option is kept");
+      check (strcmp (bwrap_config_document_option_name (doc, 0), "ro-bind") == 0 &&
+             bwrap_config_document_option_n_args (doc, 0) == 2 &&
+             args_equal (bwrap_config_document_option_args (doc, 0), ro_bind_args),
+             "options keep their names and arguments");
+      check (strcmp (bwrap_config_document_option_name (doc, 1), "setenv") == 0 &&
+             args_equal (bwrap_config_document_option_args (doc, 1), setenv_args),
+             "options keep their order and quoted text");
+      check (bwrap_config_document_option_n_args (doc, 2) == 0 &&
+             args_equal (bwrap_config_document_option_args (doc, 2), no_args),
+             "a flag has an empty argument vector");
+      check (bwrap_config_document_option_name (doc, 3) == NULL &&
+             bwrap_config_document_option_n_args (doc, 3) == -1,
+             "an index past the options names nothing");
+      check (bwrap_config_document_has_command (doc) &&
+             bwrap_config_document_command_n_args (doc) == 3 &&
+             args_equal (bwrap_config_document_command_args (doc), command_args),
+             "the command is kept");
+    }
+  bwrap_config_document_free (doc);
+  doc = NULL;
+  free (error);
+  error = NULL;
+
+  check (bwrap_config_document_parse (json, strlen (json), BWRAP_CONFIG_COMMAND_FORBIDDEN,
+                                      &doc, &error) == 0 && doc != NULL,
+         "a JSON document is parsed as YAML");
+  if (doc != NULL)
+    {
+      check (strcmp (bwrap_config_document_from (doc), "docker://ubuntu:24.04") == 0 &&
+             strcmp (bwrap_config_document_writable (doc), "/var/tmp/layer") == 0,
+             "a Docker source and its writable layer are kept, not resolved");
+      check (bwrap_config_document_n_options (doc) == 2 &&
+             args_equal (bwrap_config_document_option_args (doc, 0), bind_args),
+             "the JSON options are kept in order");
+      check (!bwrap_config_document_has_command (doc) &&
+             bwrap_config_document_command_args (doc) == NULL,
+             "a document without a command has none");
+    }
+  bwrap_config_document_free (doc);
+  doc = NULL;
+  free (error);
+  error = NULL;
+
+  /* The command rule. */
+  check_refusal ("options: []\n", BWRAP_CONFIG_COMMAND_REQUIRED, "missing 'command' key",
+                 "a launch requires a command");
+  check (document_refusal ("options: []\n", BWRAP_CONFIG_COMMAND_OPTIONAL) == NULL,
+         "an inspecting reader accepts a document without a command");
+  check (document_refusal ("command: [/bin/true]\n", BWRAP_CONFIG_COMMAND_OPTIONAL) == NULL,
+         "an inspecting reader accepts a document with a command");
+  check_refusal ("command: [/bin/true]\n", BWRAP_CONFIG_COMMAND_FORBIDDEN,
+                 "may not name a 'command'",
+                 "a launcher that runs its own program refuses a command");
+  check_refusal ("command: []\n", BWRAP_CONFIG_COMMAND_OPTIONAL,
+                 "requires a non-empty command", "an empty command is refused");
+  check_refusal ("{}\n", 7, "invalid configuration command rule",
+                 "an unknown command rule is refused");
+
+  /* What the reader refuses, located. */
+  check_refusal ("volumes: []\n", BWRAP_CONFIG_COMMAND_OPTIONAL,
+                 "1:1: unknown configuration key", "an unknown key is refused where it is");
+  check_refusal ("options:\n  - no-such-option: []\n", BWRAP_CONFIG_COMMAND_OPTIONAL,
+                 "2:5: Unknown option --no-such-option", "an unknown option is refused where it is");
+  check_refusal ("options:\n  - bind: [/only-one]\n", BWRAP_CONFIG_COMMAND_OPTIONAL,
+                 "--bind takes two arguments", "a wrong argument count is refused");
+  check_refusal ("options:\n  - from: [host]\n", BWRAP_CONFIG_COMMAND_OPTIONAL,
+                 "must be top-level keys", "a source selector is not an option");
+  check_refusal ("options:\n  - args: ['0']\n", BWRAP_CONFIG_COMMAND_OPTIONAL,
+                 "Configuration does not support --args", "an invocation control is not an option");
+  check_refusal ("from: host\nfrom: host\n", BWRAP_CONFIG_COMMAND_OPTIONAL,
+                 "2:1: duplicate 'from' key", "a duplicate field is refused");
+  check_refusal ("options: []\noptions: []\n", BWRAP_CONFIG_COMMAND_OPTIONAL,
+                 "duplicate 'options' key", "a duplicate options field is refused");
+  check_refusal ("from: somewhere\n", BWRAP_CONFIG_COMMAND_OPTIONAL,
+                 "Invalid --from source", "an invalid source is refused");
+  check_refusal ("from: host\nwritable: /layer\n", BWRAP_CONFIG_COMMAND_OPTIONAL,
+                 "--writable requires", "a writable layer needs an image");
+  check_refusal ("options: &a []\n", BWRAP_CONFIG_COMMAND_OPTIONAL,
+                 "aliases, anchors and explicit tags", "anchors are refused");
+  check_refusal ("options: []\n---\noptions: []\n", BWRAP_CONFIG_COMMAND_OPTIONAL,
+                 "exactly one YAML document", "a second document is refused");
+  check_refusal ("- bind\n", BWRAP_CONFIG_COMMAND_OPTIONAL,
+                 "configuration must be a mapping", "a document is a mapping");
+  check_refusal ("options: {bind: [/a, /b]}\n", BWRAP_CONFIG_COMMAND_OPTIONAL,
+                 "options must be a sequence", "options are a sequence");
+
+  {
+    size_t length = 1024 * 1024 + 1;
+    char *big = malloc (length);
+
+    memset (big, ' ', length);
+    check (big != NULL &&
+           bwrap_config_document_parse (big, length, BWRAP_CONFIG_COMMAND_OPTIONAL,
+                                        &doc, &error) == -1 &&
+           doc == NULL && error != NULL && strstr (error, "exceeds") != NULL,
+           "a document over 1 MiB is refused");
+    free (big);
+    free (error);
+    error = NULL;
+  }
+
+  /* Building validates what parsing validates. */
+  {
+    const char *bind[] = { "/srv", "/work" };
+    const char *one[] = { "/only-one" };
+    const char *command[] = { "/bin/true" };
+
+    doc = bwrap_config_document_new ();
+    check (bwrap_config_document_add_option (doc, "bind", 2, bind, &error) == 0,
+           "a built document accepts a valid option");
+    check (bwrap_config_document_add_option (doc, "bind", 1, one, &error) == -1 &&
+           error != NULL && strstr (error, "--bind takes two arguments") != NULL,
+           "a built document refuses an option a parsed one refuses");
+    free (error);
+    error = NULL;
+    check (bwrap_config_document_add_option (doc, "writable", 1, one, &error) == -1 &&
+           error != NULL && strstr (error, "top-level") != NULL,
+           "a built document refuses a source selector as an option");
+    free (error);
+    error = NULL;
+    check (bwrap_config_document_set_from (doc, "host", &error) == 0 &&
+           bwrap_config_document_set_from (doc, "host", &error) == -1,
+           "a built document refuses a second source");
+    free (error);
+    error = NULL;
+    check (bwrap_config_document_finish (doc, BWRAP_CONFIG_COMMAND_REQUIRED, &error) == -1,
+           "a built document applies the command rule");
+    free (error);
+    error = NULL;
+    check (bwrap_config_document_set_command (doc, 1, command, &error) == 0 &&
+           bwrap_config_document_finish (doc, BWRAP_CONFIG_COMMAND_REQUIRED, &error) == 0,
+           "a built document with a command finishes");
+    check (bwrap_config_document_n_options (doc) == 1, "a refused option is not recorded");
+    bwrap_config_document_free (doc);
+    doc = NULL;
+    free (error);
+    error = NULL;
+  }
+}
+
+/* A parsed document applied to options runs as the command line would, and
+ * a refusal at application names the record. */
+static void
+test_config_document_runs (void)
+{
+  char text[1024];
+  char result_path[sizeof (tmpdir) + 32];
+  BwrapConfigDocument *doc = NULL;
+  BwrapSourceOptions source = { 0 };
+  bwrap_options *opts = NULL;
+  char *error = NULL;
+  pid_t pid = -1;
+  int status = -1;
+  FILE *result;
+  char line[64] = "";
+
+  snprintf (result_path, sizeof (result_path), "%s/document-result", tmpdir);
+  snprintf (text, sizeof (text),
+            "from: host\n"
+            "options:\n"
+            "  - ro-bind-try: [/usr, /usr]\n"
+            "  - ro-bind-try: [/bin, /bin]\n"
+            "  - ro-bind-try: [/lib, /lib]\n"
+            "  - ro-bind-try: [/lib64, /lib64]\n"
+            "  - bind: [%s, /out]\n"
+            "  - setenv: [VALUE, first]\n"
+            "  - setenv: [VALUE, second]\n"
+            "command: [/bin/sh, -c, 'printf %%s \"$VALUE\" > /out/document-result']\n",
+            tmpdir);
+
+  check (bwrap_config_document_parse (text, strlen (text), BWRAP_CONFIG_COMMAND_REQUIRED,
+                                      &doc, &error) == 0,
+         "a runnable document is parsed");
+  opts = bwrap_options_new ();
+  check (doc != NULL &&
+         bwrap_options_apply_config_document (opts, doc, &source, &error) == 0,
+         "the document applies to options");
+  check (source.from != NULL && strcmp (source.from, "host") == 0 && source.owned_from != NULL,
+         "applying copies the source out");
+  check (bwrap_options_has_command (opts), "applying sets the document's command");
+  if (error == NULL && bwrap_spawn (opts, &pid, &error) == 0)
+    {
+      bwrap_wait (pid, &status);
+      result = fopen (result_path, "re");
+      if (result != NULL)
+        {
+          if (fgets (line, sizeof (line), result) == NULL)
+            line[0] = '\0';
+          fclose (result);
+        }
+    }
+  check (status == 0 && strcmp (line, "second") == 0,
+         "the sandbox runs the document's options in order");
+  bwrap_source_options_clear (&source);
+  bwrap_options_free (opts);
+  bwrap_config_document_free (doc);
+  doc = NULL;
+  free (error);
+  error = NULL;
+
+  {
+    static const char dangling[] = "options:\n  - perms: ['0700']\n  - bind: [/usr, /usr]\n";
+
+    check (bwrap_config_document_parse (dangling, strlen (dangling),
+                                        BWRAP_CONFIG_COMMAND_FORBIDDEN, &doc, &error) == 0,
+           "a dangling --perms passes the static reader");
+    opts = bwrap_options_new ();
+    check (doc != NULL &&
+           bwrap_options_apply_config_document (opts, doc, NULL, &error) == -1 &&
+           error != NULL && strncmp (error, "3:5: ", 5) == 0 &&
+           strstr (error, "--perms must be followed") != NULL,
+           "applying refuses it at the line and column of the record");
+    if (error != NULL && strncmp (error, "3:5: ", 5) != 0)
+      printf ("# refusal was: %s\n", error);
+    check (!bwrap_options_has_command (opts),
+           "applying a document without a command leaves the command to the caller");
+    bwrap_options_free (opts);
+    bwrap_config_document_free (doc);
+    free (error);
+  }
+}
+
 /* A sandbox started with a liveness descriptor must be torn down as soon as
  * the last copy of the write end is closed, and must keep running while it
  * is open. */
@@ -904,6 +1194,8 @@ main (void)
   test_option_classes ();
   test_argument_roles ();
   test_all_option_arguments_have_roles ();
+  test_config_documents ();
+  test_config_document_runs ();
   test_liveness_descriptor ();
 
   printf ("1..%d\n", checks);

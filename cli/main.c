@@ -17,16 +17,19 @@
  *
  */
 
+#include <errno.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
 
 #include "bwrap.h"
-#include "config-yaml.h"
 #ifdef BWRAP_DOCKER
 #include "bwrap-docker.h"
 #endif
+
+/* The library refuses a longer document; reading one byte more lets it say so. */
+#define CONFIG_MAX_BYTES (1024 * 1024)
 
 static bool
 is_config_path (const char *arg)
@@ -37,27 +40,93 @@ is_config_path (const char *arg)
          (strcmp (suffix, ".yml") == 0 || strcmp (suffix, ".yaml") == 0);
 }
 
+/* "PATH:LINE:COLUMN: reason" for a located refusal, "PATH: reason" otherwise. */
+static void
+name_file (char **error, const char *path, char *reason)
+{
+  const char *text = reason != NULL ? reason : "invalid configuration";
+  const char *separator = text[0] >= '0' && text[0] <= '9' ? ":" : ": ";
+
+  if (asprintf (error, "%s%s%s", path, separator, text) < 0)
+    *error = NULL;
+  free (reason);
+}
+
+/* Read the YAML document at path through the library's reader; a refusal
+ * names the file, the line and the column. */
+static int
+read_config (const char *path, BwrapConfigDocument **doc, char **error)
+{
+  char *contents;
+  char *reason = NULL;
+  size_t length;
+  FILE *file;
+  int status;
+
+  file = fopen (path, "re");
+  if (file == NULL)
+    {
+      if (asprintf (error, "opening YAML configuration %s: %s", path, strerror (errno)) < 0)
+        *error = NULL;
+      return -1;
+    }
+  contents = malloc (CONFIG_MAX_BYTES + 1);
+  if (contents == NULL)
+    {
+      fclose (file);
+      *error = strdup ("out of memory");
+      return -1;
+    }
+  length = fread (contents, 1, CONFIG_MAX_BYTES + 1, file);
+  if (ferror (file))
+    {
+      if (asprintf (error, "reading YAML configuration %s: %s", path, strerror (errno)) < 0)
+        *error = NULL;
+      fclose (file);
+      free (contents);
+      return -1;
+    }
+  fclose (file);
+
+  status = bwrap_config_document_parse (contents, length, BWRAP_CONFIG_COMMAND_REQUIRED,
+                                        doc, &reason);
+  free (contents);
+  if (status != 0)
+    name_file (error, path, reason);
+  return status;
+}
+
+/* Apply a document read from path to opts; a refusal names the file. */
+static int
+apply_config (bwrap_options *opts, const char *path, const BwrapConfigDocument *doc,
+              BwrapSourceOptions *source, char **error)
+{
+  char *reason = NULL;
+
+  if (bwrap_options_apply_config_document (opts, doc, source, &reason) == 0)
+    return 0;
+  name_file (error, path, reason);
+  return -1;
+}
+
 /* --check: parse the named document through the same reader, catalog and
- * source validation a launch uses, and stop there. Nothing of the document
- * is applied to the host and nothing is started, so a document a launch would
- * refuse for a static reason is refused here with the same message. */
+ * source validation a launch uses, apply it to options that are never run
+ * (which checks the order of --perms and --size), and stop there. Nothing is
+ * started, so a document a launch would refuse for a static reason is
+ * refused here with the same message. */
 static int
 check_config (const char *program_name, const char *path, char **error)
 {
   bwrap_options *document = bwrap_options_new ();
+  BwrapConfigDocument *doc = NULL;
   BwrapSourceOptions source = { 0 };
   int status = -1;
 
   bwrap_options_set_program_name (document, program_name, NULL);
 
-  if (bwrap_parse_yaml_config (document, &source, path, error) != 0)
+  if (read_config (path, &doc, error) != 0 ||
+      apply_config (document, path, doc, &source, error) != 0)
     goto out;
-
-  if (!bwrap_options_has_command (document))
-    {
-      fprintf (stderr, "bwrap: Configuration requires a non-empty command\n");
-      goto out;
-    }
 
   /* An image source is checked, never resolved: --check must not contact
    * Docker. A build without Docker support would refuse it at launch, so the
@@ -65,7 +134,7 @@ check_config (const char *program_name, const char *path, char **error)
 #ifndef BWRAP_DOCKER
   if (bwrap_source_docker_image (&source) != NULL)
     {
-      error = strdup ("--from docker://REF requires Docker support, which was not built in");
+      *error = strdup ("--from docker://REF requires Docker support, which was not built in");
       goto out;
     }
 #endif
@@ -73,6 +142,7 @@ check_config (const char *program_name, const char *path, char **error)
   status = 0;
 
 out:
+  bwrap_config_document_free (doc);
   bwrap_source_options_clear (&source);
   bwrap_options_free (document);
   return status;
@@ -98,7 +168,14 @@ main (int argc, char **argv)
   opts = bwrap_options_new ();
   bwrap_options_set_program_name (opts, argv[0], NULL);
   if (config_file)
-    parsed = bwrap_parse_yaml_config (opts, &source, argv[1], &error);
+    {
+      BwrapConfigDocument *doc = NULL;
+
+      parsed = read_config (argv[1], &doc, &error);
+      if (parsed == 0)
+        parsed = apply_config (opts, argv[1], doc, &source, &error);
+      bwrap_config_document_free (doc);
+    }
   else
     {
       bwrap_options_set_unknown_option_handler (opts, bwrap_source_option, &source);

@@ -8,6 +8,12 @@ COMMAND [ARG ...]`), from a single YAML file (`bwrap config.yml`), or as a
 Python mapping (`bwrap.spawn_config(mapping)`). These forms use the same
 sandbox operations. Bubblewrap does not expand shell syntax in argument
 vectors. To run a shell expression, explicitly invoke a shell with `-c`.
+One reader validates all of them: libbwrap's `bwrap_config_document_parse()`
+reads YAML text (JSON is YAML) into a document without applying it, and a
+Python mapping is built into the same document, so each frontend refuses a
+document with the same message. A launcher that runs its own program parses
+with `BWRAP_CONFIG_COMMAND_FORBIDDEN` and supplies the command when it applies
+the document (`bwrap_options_apply_config_document()`; see `include/bwrap.h`).
 `bwrap --check FILE` runs the same reader, catalog and source validation on a
 YAML file and exits without starting anything, for a launcher that wants a
 document's static refusals before it reserves resources.
@@ -131,12 +137,12 @@ These control invocation, not the sandbox configuration. They are not entries in
   when applying or starting the sandbox.
 - `UID`, `GID` and `BYTES` are decimal integers; `OCTAL` is a mode in octal.
   `CAP` is a capability name or `ALL`. Other arguments are literal text.
-  The CLI's YAML reader takes scalar arguments as text; Python takes strings
+  The YAML reader takes scalar arguments as text; Python takes strings
   from an already decoded mapping. Quote YAML values that a decoder would
   otherwise turn into numbers, booleans or nulls before passing that mapping
-  to Python. The CLI accepts one document of up to 1 MiB, without aliases,
-  anchors or explicit tags, and refuses YAML files under elevated UID or GID
-  rather than opening a caller-specified path with elevated privileges.
+  to Python. The reader accepts one document of up to 1 MiB, without aliases,
+  anchors or explicit tags. The CLI refuses YAML files under elevated UID or
+  GID rather than opening a caller-specified path with elevated privileges.
 - Docker sources require Docker support in the build, a locally available
   image in a containerd snapshotter, and access to the Docker daemon. An image
   is not downloaded. Elevated execution does not support Docker sources.

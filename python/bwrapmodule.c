@@ -1954,20 +1954,6 @@ config_mapping_items (PyObject *mapping, const char *message)
 }
 
 static int
-config_validate_operation (const char *name, int argc, const char *const argv[],
-                           char **error)
-{
-  int status = bwrap_config_validate_option (name, argc, argv, error);
-
-  if (status <= 0)
-    return status;
-
-  if (asprintf (error, "Unknown option --%s", name) < 0)
-    *error = NULL;
-  return -1;
-}
-
-static int
 config_source_string (PyObject *value, const char *key, const char **out)
 {
   Py_ssize_t length;
@@ -1994,15 +1980,18 @@ config_source_string (PyObject *value, const char *key, const char **out)
   return 0;
 }
 
-static PyObject *
-decode_config (PyObject *mapping, bool require_command)
+/* Decode a mapping into a library document. Python's own concerns stay
+ * here - the types of the decoded objects - while names, syntax, arity, the
+ * command and the source are validated by the library's document builder,
+ * the reader the YAML file goes through. */
+static BwrapConfigDocument *
+decode_config (PyObject *mapping, unsigned flags)
 {
   PyObject *items = NULL, *options = NULL, *command = NULL;
   PyObject *from = NULL, *writable = NULL;
-  BwrapSourceOptions source = { 0 };
   PyObject *entries = NULL, *operation = NULL, *keep = NULL;
-  PyObject *normalized_options = NULL, *normalized_command = NULL;
-  PyObject *result = NULL;
+  BwrapConfigDocument *doc = NULL, *result = NULL;
+  const char *text = NULL;
   const char **argv = NULL;
   int argc = 0;
   Py_ssize_t i;
@@ -2048,15 +2037,7 @@ decode_config (PyObject *mapping, bool require_command)
       *field = PyTuple_GET_ITEM (pair, 1);
     }
 
-  if (command == NULL && require_command)
-    {
-      PyErr_SetString (PyExc_ValueError, "configuration requires command");
-      goto out;
-    }
-
-  normalized_options = PyList_New (0);
-  if (normalized_options == NULL)
-    goto out;
+  doc = bwrap_config_document_new ();
 
   if (options != NULL)
     {
@@ -2109,33 +2090,12 @@ decode_config (PyObject *mapping, bool require_command)
           if (config_argv (PyTuple_GET_ITEM (pair, 1), &argv, &argc, &keep) != 0)
             goto out;
 
-          if (config_validate_operation (name, argc, argv, &error) != 0)
+          if (bwrap_config_document_add_option (doc, name, argc, argv, &error) != 0)
             {
               PyErr_Format (PyExc_ValueError, "options[%zd]: %s", i,
                             error != NULL ? error : "invalid option");
               goto out;
             }
-
-          {
-            PyObject *arguments = PySequence_List (keep);
-            PyObject *record;
-            PyObject *normalized_key;
-            int added = -1;
-
-            if (arguments == NULL)
-              goto out;
-            normalized_key = PyUnicode_FromObject (key);
-            record = normalized_key != NULL ? PyDict_New () : NULL;
-            if (record != NULL)
-              added = PyDict_SetItem (record, normalized_key, arguments);
-            Py_XDECREF (normalized_key);
-            Py_DECREF (arguments);
-            if (added == 0)
-              added = PyList_Append (normalized_options, record);
-            Py_XDECREF (record);
-            if (added != 0)
-              goto out;
-          }
 
           PyMem_Free (argv);
           argv = NULL;
@@ -2148,33 +2108,37 @@ decode_config (PyObject *mapping, bool require_command)
     {
       if (config_argv (command, &argv, &argc, &keep) != 0)
         goto out;
-      if (bwrap_config_validate_command (argc, argv, &error) != 0)
+      if (bwrap_config_document_set_command (doc, argc, argv, &error) != 0)
         {
           PyErr_SetString (PyExc_ValueError, error != NULL ? error : "invalid configuration command");
           goto out;
         }
-      normalized_command = PySequence_List (keep);
-      if (normalized_command == NULL)
-        goto out;
     }
 
-  if (config_source_string (from, "from", &source.from) != 0 ||
-      config_source_string (writable, "writable", &source.writable) != 0)
+  if (config_source_string (from, "from", &text) != 0)
     goto out;
-  if (bwrap_source_validate (&source, &error) != 0)
+  if (text != NULL && bwrap_config_document_set_from (doc, text, &error) != 0)
+    {
+      PyErr_SetString (PyExc_ValueError, error != NULL ? error : "invalid sandbox source");
+      goto out;
+    }
+  text = NULL;
+  if (config_source_string (writable, "writable", &text) != 0)
+    goto out;
+  if (text != NULL && bwrap_config_document_set_writable (doc, text, &error) != 0)
     {
       PyErr_SetString (PyExc_ValueError, error != NULL ? error : "invalid sandbox source");
       goto out;
     }
 
-  result = PyDict_New ();
-  if (result != NULL &&
-      ((from != NULL && PyDict_SetItemString (result, "from", from) != 0) ||
-       (writable != NULL && PyDict_SetItemString (result, "writable", writable) != 0) ||
-       PyDict_SetItemString (result, "options", normalized_options) != 0 ||
-       (normalized_command != NULL &&
-        PyDict_SetItemString (result, "command", normalized_command) != 0)))
-    Py_CLEAR (result);
+  if (bwrap_config_document_finish (doc, flags, &error) != 0)
+    {
+      PyErr_SetString (PyExc_ValueError, error != NULL ? error : "invalid configuration");
+      goto out;
+    }
+
+  result = doc;
+  doc = NULL;
 
 out:
   free (error);
@@ -2183,67 +2147,112 @@ out:
   Py_XDECREF (operation);
   Py_XDECREF (entries);
   Py_XDECREF (items);
-  Py_XDECREF (normalized_options);
-  Py_XDECREF (normalized_command);
+  bwrap_config_document_free (doc);
   return result;
+}
+
+static PyObject *
+string_list (const char *const *args)
+{
+  PyObject *list = PyList_New (0);
+
+  for (; list != NULL && *args != NULL; args++)
+    {
+      PyObject *item = PyUnicode_FromString (*args);
+
+      if (item == NULL || PyList_Append (list, item) != 0)
+        Py_CLEAR (list);
+      Py_XDECREF (item);
+    }
+  return list;
+}
+
+/* The normalized mapping of a document: from and writable when present,
+ * the ordered options, and the command when present. */
+static PyObject *
+document_mapping (const BwrapConfigDocument *doc)
+{
+  PyObject *result = PyDict_New ();
+  PyObject *options = PyList_New (0);
+  PyObject *value = NULL;
+  size_t i;
+
+  if (result == NULL || options == NULL)
+    goto fail;
+
+  for (i = 0; i < bwrap_config_document_n_options (doc); i++)
+    {
+      PyObject *record = PyDict_New ();
+      int added = -1;
+
+      value = record != NULL ? string_list (bwrap_config_document_option_args (doc, i)) : NULL;
+      if (value != NULL &&
+          PyDict_SetItemString (record, bwrap_config_document_option_name (doc, i), value) == 0)
+        added = PyList_Append (options, record);
+      Py_XDECREF (record);
+      Py_CLEAR (value);
+      if (added != 0)
+        goto fail;
+    }
+
+  if ((bwrap_config_document_from (doc) != NULL &&
+       ((value = PyUnicode_FromString (bwrap_config_document_from (doc))) == NULL ||
+        PyDict_SetItemString (result, "from", value) != 0)))
+    goto fail;
+  Py_CLEAR (value);
+  if ((bwrap_config_document_writable (doc) != NULL &&
+       ((value = PyUnicode_FromString (bwrap_config_document_writable (doc))) == NULL ||
+        PyDict_SetItemString (result, "writable", value) != 0)))
+    goto fail;
+  Py_CLEAR (value);
+  if (PyDict_SetItemString (result, "options", options) != 0)
+    goto fail;
+  if (bwrap_config_document_has_command (doc) &&
+      ((value = string_list (bwrap_config_document_command_args (doc))) == NULL ||
+       PyDict_SetItemString (result, "command", value) != 0))
+    goto fail;
+
+  Py_XDECREF (value);
+  Py_DECREF (options);
+  return result;
+
+fail:
+  Py_XDECREF (value);
+  Py_XDECREF (options);
+  Py_XDECREF (result);
+  return NULL;
 }
 
 static PyObject *
 module_parse_config (PyObject *Py_UNUSED (self), PyObject *mapping)
 {
-  return decode_config (mapping, false);
+  BwrapConfigDocument *doc = decode_config (mapping, BWRAP_CONFIG_COMMAND_OPTIONAL);
+  PyObject *result;
+
+  if (doc == NULL)
+    return NULL;
+  result = document_mapping (doc);
+  bwrap_config_document_free (doc);
+  return result;
 }
 
 static PyObject *
 module_spawn_config (PyObject *Py_UNUSED (self), PyObject *mapping)
 {
-  PyObject *decoded = decode_config (mapping, true);
+  BwrapConfigDocument *doc = decode_config (mapping, BWRAP_CONFIG_COMMAND_REQUIRED);
   PyObject *options_obj, *result = NULL;
-  PyObject *operations;
-  PyObject *keep = NULL;
-  const char **argv = NULL;
-  int argc, rc;
-  Py_ssize_t i;
+  int rc;
   char *error = NULL;
   bwrap_options *opts = NULL;
   BwrapSourceOptions source = { 0 };
 
-  if (decoded == NULL)
+  if (doc == NULL)
     return NULL;
 
-  if (config_source_string (PyDict_GetItemString (decoded, "from"), "from", &source.from) != 0 ||
-      config_source_string (PyDict_GetItemString (decoded, "writable"), "writable", &source.writable) != 0)
-    goto out;
-
   opts = bwrap_options_new ();
-  operations = PyDict_GetItemString (decoded, "options");
-  for (i = 0; i < PyList_GET_SIZE (operations); i++)
+  if (bwrap_options_apply_config_document (opts, doc, &source, &error) != 0)
     {
-      PyObject *record = PyList_GET_ITEM (operations, i);
-      PyObject *name, *arguments;
-      Py_ssize_t pos = 0;
-
-      PyDict_Next (record, &pos, &name, &arguments);
-      if (sequence_to_argv (arguments, &argv, &argc, &keep) != 0)
-        goto out;
-      rc = bwrap_options_apply_config_option (opts, PyUnicode_AsUTF8 (name),
-                                              argc, argv, &error);
-      if (rc != 0)
-        {
-          PyErr_Format (PyExc_ValueError, "options[%zd]: %s", i,
-                        error != NULL ? error : "invalid option");
-          goto out;
-        }
-      PyMem_Free (argv);
-      argv = NULL;
-      Py_CLEAR (keep);
-    }
-
-  if (sequence_to_argv (PyDict_GetItemString (decoded, "command"), &argv, &argc, &keep) != 0)
-    goto out;
-  if (bwrap_options_finish_config (opts, argc, argv, &error) != 0)
-    {
-      PyErr_SetString (PyExc_ValueError, error != NULL ? error : "invalid configuration command");
+      PyErr_SetString (PyExc_ValueError, error != NULL ? error : "invalid configuration");
       goto out;
     }
 
@@ -2260,6 +2269,7 @@ module_spawn_config (PyObject *Py_UNUSED (self), PyObject *mapping)
   if (PyErr_CheckSignals () != 0)
     goto out;
 #else
+  (void) rc;
   if (bwrap_source_docker_image (&source) != NULL)
     {
       PyErr_SetString (PyExc_ValueError, "Docker source is unavailable in this build");
@@ -2275,9 +2285,8 @@ module_spawn_config (PyObject *Py_UNUSED (self), PyObject *mapping)
 out:
   free (error);
   bwrap_options_free (opts);
-  PyMem_Free (argv);
-  Py_XDECREF (keep);
-  Py_DECREF (decoded);
+  bwrap_source_options_clear (&source);
+  bwrap_config_document_free (doc);
   return result;
 }
 

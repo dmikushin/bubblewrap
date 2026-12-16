@@ -262,6 +262,89 @@ BWRAP_API int bwrap_source_option (const char *option, const char *const *args,
                                    int n_args, int *consumed, void *user_data,
                                    char **error);
 
+/* Configuration documents (docs/configuration.md): `from`, `writable`, the
+ * ordered `options` and `command`, read and validated without applying
+ * anything. The YAML file, the Python mapping and an embedding launcher go
+ * through this one reader, so a document is refused by every frontend with
+ * the same message. Validation checks names, syntax, arity, the command and
+ * the source; it does not access descriptors or paths, contact Docker or
+ * check the order of --perms and --size, which applying checks. It does not
+ * authorize anything: a launcher decides which operations it accepts
+ * (bwrap_config_option_class).
+ *
+ * The command rule says what the `command` field may be: a launch requires
+ * it, an inspecting reader accepts either, and a launcher that runs its own
+ * program forbids it. */
+typedef enum
+{
+  BWRAP_CONFIG_COMMAND_REQUIRED  = 0,
+  BWRAP_CONFIG_COMMAND_OPTIONAL  = 1,
+  BWRAP_CONFIG_COMMAND_FORBIDDEN = 2,
+  BWRAP_CONFIG_COMMAND_MASK      = 3,
+} BwrapConfigCommandRule;
+
+typedef struct BwrapConfigDocument BwrapConfigDocument;
+
+/* Parse one YAML document (JSON is YAML) of at most 1 MiB, without aliases,
+ * anchors or explicit tags. flags holds a command rule. On success *out owns
+ * a document for bwrap_config_document_free; on failure *out is NULL and
+ * *error says "LINE:COLUMN: reason". */
+BWRAP_API int bwrap_config_document_parse (const char           *text,
+                                           size_t                length,
+                                           unsigned              flags,
+                                           BwrapConfigDocument **out,
+                                           char                **error);
+
+/* Build a document from already decoded data (the Python mapping). Each
+ * call validates what it adds as the parser does; finish applies the command
+ * rule and validates the source. */
+BWRAP_API BwrapConfigDocument *bwrap_config_document_new (void);
+BWRAP_API int bwrap_config_document_set_from (BwrapConfigDocument *doc,
+                                              const char          *from,
+                                              char               **error);
+BWRAP_API int bwrap_config_document_set_writable (BwrapConfigDocument *doc,
+                                                  const char          *writable,
+                                                  char               **error);
+BWRAP_API int bwrap_config_document_add_option (BwrapConfigDocument *doc,
+                                                const char          *name,
+                                                int                  argc,
+                                                const char *const    argv[],
+                                                char               **error);
+BWRAP_API int bwrap_config_document_set_command (BwrapConfigDocument *doc,
+                                                 int                  argc,
+                                                 const char *const    argv[],
+                                                 char               **error);
+BWRAP_API int bwrap_config_document_finish (BwrapConfigDocument *doc,
+                                            unsigned             flags,
+                                            char               **error);
+BWRAP_API void bwrap_config_document_free (BwrapConfigDocument *doc);
+
+/* Read access. from and writable are NULL when absent; option indexes run
+ * from 0 to n_options - 1, and argument vectors are NULL-terminated. */
+BWRAP_API const char *bwrap_config_document_from (const BwrapConfigDocument *doc);
+BWRAP_API const char *bwrap_config_document_writable (const BwrapConfigDocument *doc);
+BWRAP_API size_t bwrap_config_document_n_options (const BwrapConfigDocument *doc);
+BWRAP_API const char *bwrap_config_document_option_name (const BwrapConfigDocument *doc,
+                                                         size_t                     index);
+BWRAP_API int bwrap_config_document_option_n_args (const BwrapConfigDocument *doc,
+                                                   size_t                     index);
+BWRAP_API const char *const *bwrap_config_document_option_args (const BwrapConfigDocument *doc,
+                                                                size_t                     index);
+BWRAP_API bool bwrap_config_document_has_command (const BwrapConfigDocument *doc);
+BWRAP_API int bwrap_config_document_command_n_args (const BwrapConfigDocument *doc);
+BWRAP_API const char *const *bwrap_config_document_command_args (const BwrapConfigDocument *doc);
+
+/* Apply a document's options in order and, when it has a command, finish
+ * with it (bwrap_options_finish_config); without one the caller finishes.
+ * source, if not NULL, receives copies of from and writable (clear it with
+ * bwrap_source_options_clear). A failure names the record: its LINE:COLUMN
+ * for a parsed document, options[INDEX] for a built one. Discard opts after
+ * an error. */
+BWRAP_API int bwrap_options_apply_config_document (bwrap_options             *opts,
+                                                   const BwrapConfigDocument *doc,
+                                                   BwrapSourceOptions        *source,
+                                                   char                     **error);
+
 /* Records environment entries - each "NAME=value" - that are applied before
  * everything the command line records, so that --setenv, --unsetenv and
  * --clearenv still win over them. The environment is cleared first. May be
