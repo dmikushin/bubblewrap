@@ -134,9 +134,11 @@ typedef enum
  * the sandbox sees (src/bwrap-layout.def); ENVIRONMENT options shape the
  * sandbox's environment without setting the launcher's identity or
  * lifetime (src/bwrap-environment.def); PRIVILEGED ones set identity,
- * privilege, namespaces or descriptors, and so does every option bwrap does
- * not classify as layout or environment; CONTROL ones are invocation
- * controls, not operations. UNKNOWN: no such option. */
+ * privilege, namespaces or descriptors, and any other option not listed in
+ * those two files is privileged as well, including options added later;
+ * CONTROL ones are invocation controls, not operations. UNKNOWN: no such
+ * option, including the top-level source selectors (--from, --writable),
+ * which are fields rather than entries of `options`. */
 typedef enum
 {
   BWRAP_OPTION_CLASS_UNKNOWN = 0,
@@ -153,14 +155,17 @@ BWRAP_API BwrapConfigField bwrap_config_field_id (const char *name);
 /* Typed role of one argument of an option of a configuration mapping,
  * named as in `options` (without leading dashes). The role says how the
  * launcher may treat the argument: HOST_PATH names a path resolved on the
- * host (a bind source, a writable layer directory, a checked file),
- * SANDBOX_PATH a path inside the sandbox (destinations, mount points,
- * chdir), LINK_TARGET a symlink's target, FD a descriptor in the invoking
- * process, VALUE a literal value (environment value, hostname, labels),
- * NAME an identifier (environment variable or capability name), MODE an
- * octal mode, SIZE a byte count and NUMBER a uid or gid. NONE is returned
- * for a flag, an out-of-range index, an unknown option, or a malformed
- * name. */
+ * host by bwrap's own setup process, so a magic link such as
+ * /proc/self/fd/N refers to bwrap's descriptor table rather than the
+ * launcher's and a launcher that reserves host paths must refuse or
+ * pre-resolve such arguments (for example a bind source, a writable layer
+ * directory, a checked file); SANDBOX_PATH names a location in the
+ * sandbox's file system (destinations, mount points, chdir); LINK_TARGET
+ * is a symlink's target; FD is a descriptor in the invoking process; VALUE
+ * is a literal value (environment value, hostname, labels); NAME is an
+ * identifier (environment variable or capability name); MODE is an octal
+ * mode; SIZE is a byte count; NUMBER is a uid or gid. NONE is returned for
+ * a flag, an out-of-range index, an unknown option, or a malformed name. */
 typedef enum
 {
   BWRAP_ARG_ROLE_NONE = 0,

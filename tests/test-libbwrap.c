@@ -459,17 +459,259 @@ test_argument_roles (void)
          "NULL has no role");
 }
 
-/* Every option in the catalog that takes arguments must give each of them a
- * role, read back by the name a launcher would use. */
+typedef struct
+{
+  const char *name;
+  int arity;
+  BwrapArgRole roles[2];
+} ExpectedOptionRoles;
+
+static const char *
+arg_role_name (BwrapArgRole role)
+{
+  switch (role)
+    {
+    case BWRAP_ARG_ROLE_NONE:
+      return "NONE";
+    case BWRAP_ARG_ROLE_HOST_PATH:
+      return "HOST_PATH";
+    case BWRAP_ARG_ROLE_SANDBOX_PATH:
+      return "SANDBOX_PATH";
+    case BWRAP_ARG_ROLE_LINK_TARGET:
+      return "LINK_TARGET";
+    case BWRAP_ARG_ROLE_FD:
+      return "FD";
+    case BWRAP_ARG_ROLE_VALUE:
+      return "VALUE";
+    case BWRAP_ARG_ROLE_NAME:
+      return "NAME";
+    case BWRAP_ARG_ROLE_MODE:
+      return "MODE";
+    case BWRAP_ARG_ROLE_SIZE:
+      return "SIZE";
+    case BWRAP_ARG_ROLE_NUMBER:
+      return "NUMBER";
+    default:
+      return "NONE";
+    }
+
+  return "NONE";
+}
+
+static const char *
+skip_catalog_space (const char *p)
+{
+  while (*p == ' ' || *p == '\t')
+    p++;
+  return p;
+}
+
+static const char *
+skip_catalog_quoted (const char *p, char *out, size_t out_size)
+{
+  size_t length = 0;
+
+  if (*p != '"')
+    return NULL;
+  p++;
+  while (*p != '\0' && *p != '"')
+    {
+      char c = *p++;
+
+      if (c == '\\' && *p != '\0')
+        c = *p++;
+      if (out != NULL)
+        {
+          if (length + 1 >= out_size)
+            return NULL;
+          out[length++] = c;
+        }
+    }
+  if (*p != '"')
+    return NULL;
+  if (out != NULL)
+    out[length] = '\0';
+  return p + 1;
+}
+
+/* Parses one BWRAP_OPTION row of src/bwrap-config.def completely, so that a
+ * row with an unexpected shape is rejected instead of skipped. */
+static bool
+parse_catalog_option (const char *line, char *name, size_t name_size,
+                      int *arity, char *roles, size_t roles_size)
+{
+  const char *p;
+  const char *q;
+  char quoted[256];
+  char *end;
+  long value;
+  size_t length;
+
+  if (strncmp (line, "BWRAP_OPTION", strlen ("BWRAP_OPTION")) != 0)
+    return false;
+  p = skip_catalog_space (line + strlen ("BWRAP_OPTION"));
+  if (*p != '(')
+    return false;
+  p = skip_catalog_space (p + 1);
+
+  /* Identifier */
+  q = p;
+  while ((*q >= 'A' && *q <= 'Z') || (*q >= '0' && *q <= '9') || *q == '_')
+    q++;
+  if (q == p)
+    return false;
+  p = skip_catalog_space (q);
+  if (*p != ',')
+    return false;
+  p = skip_catalog_space (p + 1);
+
+  /* Name, without leading dashes */
+  p = skip_catalog_quoted (p, quoted, sizeof (quoted));
+  if (p == NULL)
+    return false;
+  if (strlen (quoted) < 3 || quoted[0] != '-' || quoted[1] != '-' ||
+      strlen (quoted + 2) >= name_size)
+    return false;
+  strcpy (name, quoted + 2);
+  p = skip_catalog_space (p);
+  if (*p != ',')
+    return false;
+  p = skip_catalog_space (p + 1);
+
+  /* Arity */
+  value = strtol (p, &end, 10);
+  if (end == p || value < 0 || value > 100)
+    return false;
+  *arity = (int) value;
+  p = skip_catalog_space (end);
+  if (*p != ',')
+    return false;
+  p = skip_catalog_space (p + 1);
+
+  /* Human argument kinds */
+  p = skip_catalog_quoted (p, NULL, 0);
+  if (p == NULL)
+    return false;
+  p = skip_catalog_space (p);
+  if (*p != ',')
+    return false;
+  p = skip_catalog_space (p + 1);
+
+  /* Argument roles */
+  p = skip_catalog_quoted (p, roles, roles_size);
+  if (p == NULL)
+    return false;
+  p = skip_catalog_space (p);
+  if (*p != ',')
+    return false;
+  p = skip_catalog_space (p + 1);
+
+  /* Scope */
+  q = p;
+  while ((*q >= 'A' && *q <= 'Z') || (*q >= '0' && *q <= '9') || *q == '_')
+    q++;
+  length = (size_t) (q - p);
+  if (length == 0)
+    return false;
+  p = skip_catalog_space (q);
+  if (*p != ',')
+    return false;
+  p = skip_catalog_space (p + 1);
+
+  /* Reference description */
+  p = skip_catalog_quoted (p, NULL, 0);
+  if (p == NULL)
+    return false;
+  p = skip_catalog_space (p);
+  if (*p != ')')
+    return false;
+  p = skip_catalog_space (p + 1);
+  return *p == '\0' || *p == '\n' || *p == '\r';
+}
+
+/* Every option in the catalog must match this explicit table: exact arity,
+ * one role token per argument, and the exact role for every argument. */
 static void
 test_all_option_arguments_have_roles (void)
 {
+  static const ExpectedOptionRoles expected[] = {
+    { "help",                   0, { BWRAP_ARG_ROLE_NONE, BWRAP_ARG_ROLE_NONE } },
+    { "version",                0, { BWRAP_ARG_ROLE_NONE, BWRAP_ARG_ROLE_NONE } },
+    { "args",                   1, { BWRAP_ARG_ROLE_FD, BWRAP_ARG_ROLE_NONE } },
+    { "check",                  1, { BWRAP_ARG_ROLE_HOST_PATH, BWRAP_ARG_ROLE_NONE } },
+    { "unshare-all",            0, { BWRAP_ARG_ROLE_NONE, BWRAP_ARG_ROLE_NONE } },
+    { "share-net",              0, { BWRAP_ARG_ROLE_NONE, BWRAP_ARG_ROLE_NONE } },
+    { "unshare-user",           0, { BWRAP_ARG_ROLE_NONE, BWRAP_ARG_ROLE_NONE } },
+    { "unshare-user-try",       0, { BWRAP_ARG_ROLE_NONE, BWRAP_ARG_ROLE_NONE } },
+    { "unshare-ipc",            0, { BWRAP_ARG_ROLE_NONE, BWRAP_ARG_ROLE_NONE } },
+    { "unshare-pid",            0, { BWRAP_ARG_ROLE_NONE, BWRAP_ARG_ROLE_NONE } },
+    { "unshare-net",            0, { BWRAP_ARG_ROLE_NONE, BWRAP_ARG_ROLE_NONE } },
+    { "unshare-uts",            0, { BWRAP_ARG_ROLE_NONE, BWRAP_ARG_ROLE_NONE } },
+    { "unshare-cgroup",         0, { BWRAP_ARG_ROLE_NONE, BWRAP_ARG_ROLE_NONE } },
+    { "unshare-cgroup-try",     0, { BWRAP_ARG_ROLE_NONE, BWRAP_ARG_ROLE_NONE } },
+    { "userns",                 1, { BWRAP_ARG_ROLE_FD, BWRAP_ARG_ROLE_NONE } },
+    { "userns2",                1, { BWRAP_ARG_ROLE_FD, BWRAP_ARG_ROLE_NONE } },
+    { "disable-userns",         0, { BWRAP_ARG_ROLE_NONE, BWRAP_ARG_ROLE_NONE } },
+    { "assert-userns-disabled", 0, { BWRAP_ARG_ROLE_NONE, BWRAP_ARG_ROLE_NONE } },
+    { "pidns",                  1, { BWRAP_ARG_ROLE_FD, BWRAP_ARG_ROLE_NONE } },
+    { "uid",                    1, { BWRAP_ARG_ROLE_NUMBER, BWRAP_ARG_ROLE_NONE } },
+    { "gid",                    1, { BWRAP_ARG_ROLE_NUMBER, BWRAP_ARG_ROLE_NONE } },
+    { "hostname",               1, { BWRAP_ARG_ROLE_VALUE, BWRAP_ARG_ROLE_NONE } },
+    { "chdir",                  1, { BWRAP_ARG_ROLE_SANDBOX_PATH, BWRAP_ARG_ROLE_NONE } },
+    { "clearenv",               0, { BWRAP_ARG_ROLE_NONE, BWRAP_ARG_ROLE_NONE } },
+    { "setenv",                 2, { BWRAP_ARG_ROLE_NAME, BWRAP_ARG_ROLE_VALUE } },
+    { "unsetenv",               1, { BWRAP_ARG_ROLE_NAME, BWRAP_ARG_ROLE_NONE } },
+    { "lock-file",              1, { BWRAP_ARG_ROLE_SANDBOX_PATH, BWRAP_ARG_ROLE_NONE } },
+    { "sync-fd",                1, { BWRAP_ARG_ROLE_FD, BWRAP_ARG_ROLE_NONE } },
+    { "bind",                   2, { BWRAP_ARG_ROLE_HOST_PATH, BWRAP_ARG_ROLE_SANDBOX_PATH } },
+    { "bind-try",               2, { BWRAP_ARG_ROLE_HOST_PATH, BWRAP_ARG_ROLE_SANDBOX_PATH } },
+    { "dev-bind",               2, { BWRAP_ARG_ROLE_HOST_PATH, BWRAP_ARG_ROLE_SANDBOX_PATH } },
+    { "dev-bind-try",           2, { BWRAP_ARG_ROLE_HOST_PATH, BWRAP_ARG_ROLE_SANDBOX_PATH } },
+    { "ro-bind",                2, { BWRAP_ARG_ROLE_HOST_PATH, BWRAP_ARG_ROLE_SANDBOX_PATH } },
+    { "ro-bind-try",            2, { BWRAP_ARG_ROLE_HOST_PATH, BWRAP_ARG_ROLE_SANDBOX_PATH } },
+    { "remount-ro",             1, { BWRAP_ARG_ROLE_SANDBOX_PATH, BWRAP_ARG_ROLE_NONE } },
+    { "exec-label",             1, { BWRAP_ARG_ROLE_VALUE, BWRAP_ARG_ROLE_NONE } },
+    { "file-label",             1, { BWRAP_ARG_ROLE_VALUE, BWRAP_ARG_ROLE_NONE } },
+    { "proc",                   1, { BWRAP_ARG_ROLE_SANDBOX_PATH, BWRAP_ARG_ROLE_NONE } },
+    { "dev",                    1, { BWRAP_ARG_ROLE_SANDBOX_PATH, BWRAP_ARG_ROLE_NONE } },
+    { "tmpfs",                  1, { BWRAP_ARG_ROLE_SANDBOX_PATH, BWRAP_ARG_ROLE_NONE } },
+    { "mqueue",                 1, { BWRAP_ARG_ROLE_SANDBOX_PATH, BWRAP_ARG_ROLE_NONE } },
+    { "dir",                    1, { BWRAP_ARG_ROLE_SANDBOX_PATH, BWRAP_ARG_ROLE_NONE } },
+    { "file",                   2, { BWRAP_ARG_ROLE_FD, BWRAP_ARG_ROLE_SANDBOX_PATH } },
+    { "bind-data",              2, { BWRAP_ARG_ROLE_FD, BWRAP_ARG_ROLE_SANDBOX_PATH } },
+    { "ro-bind-data",           2, { BWRAP_ARG_ROLE_FD, BWRAP_ARG_ROLE_SANDBOX_PATH } },
+    { "symlink",                2, { BWRAP_ARG_ROLE_LINK_TARGET, BWRAP_ARG_ROLE_SANDBOX_PATH } },
+    { "seccomp",                1, { BWRAP_ARG_ROLE_FD, BWRAP_ARG_ROLE_NONE } },
+    { "add-seccomp-fd",         1, { BWRAP_ARG_ROLE_FD, BWRAP_ARG_ROLE_NONE } },
+    { "block-fd",               1, { BWRAP_ARG_ROLE_FD, BWRAP_ARG_ROLE_NONE } },
+    { "userns-block-fd",        1, { BWRAP_ARG_ROLE_FD, BWRAP_ARG_ROLE_NONE } },
+    { "info-fd",                1, { BWRAP_ARG_ROLE_FD, BWRAP_ARG_ROLE_NONE } },
+    { "exec-fd",                1, { BWRAP_ARG_ROLE_FD, BWRAP_ARG_ROLE_NONE } },
+    { "setup-error-fd",         1, { BWRAP_ARG_ROLE_FD, BWRAP_ARG_ROLE_NONE } },
+    { "json-status-fd",         1, { BWRAP_ARG_ROLE_FD, BWRAP_ARG_ROLE_NONE } },
+    { "new-session",            0, { BWRAP_ARG_ROLE_NONE, BWRAP_ARG_ROLE_NONE } },
+    { "die-with-parent",        0, { BWRAP_ARG_ROLE_NONE, BWRAP_ARG_ROLE_NONE } },
+    { "as-pid-1",               0, { BWRAP_ARG_ROLE_NONE, BWRAP_ARG_ROLE_NONE } },
+    { "cap-add",                1, { BWRAP_ARG_ROLE_NAME, BWRAP_ARG_ROLE_NONE } },
+    { "cap-drop",               1, { BWRAP_ARG_ROLE_NAME, BWRAP_ARG_ROLE_NONE } },
+    { "perms",                  1, { BWRAP_ARG_ROLE_MODE, BWRAP_ARG_ROLE_NONE } },
+    { "size",                   1, { BWRAP_ARG_ROLE_SIZE, BWRAP_ARG_ROLE_NONE } },
+    { "chmod",                  2, { BWRAP_ARG_ROLE_MODE, BWRAP_ARG_ROLE_SANDBOX_PATH } },
+    { "from",                   1, { BWRAP_ARG_ROLE_VALUE, BWRAP_ARG_ROLE_NONE } },
+    { "writable",               1, { BWRAP_ARG_ROLE_HOST_PATH, BWRAP_ARG_ROLE_NONE } },
+  };
+  const size_t n_expected = sizeof (expected) / sizeof (expected[0]);
+  bool matched[sizeof (expected) / sizeof (expected[0])] = { false };
   FILE *f;
-  char line[4096];
+  char line[8192];
   char path[4096];
-  char what[160];
-  int options = 0;
-  const size_t prefix = strlen ("BWRAP_OPTION(");
+  char what[192];
+  int rows = 0;
+  int unparsable = 0;
+  int unmatched = 0;
+  int duplicates = 0;
+  int missing = 0;
+  size_t i;
 
   snprintf (path, sizeof (path), "%s/src/bwrap-config.def", BWRAP_SOURCE_DIR);
   f = fopen (path, "r");
@@ -479,49 +721,110 @@ test_all_option_arguments_have_roles (void)
 
   while (fgets (line, sizeof (line), f) != NULL)
     {
-      const char *p;
-      const char *name_start;
-      const char *name_end;
+      const char *p = line;
       char name[64];
-      char *end;
-      long arity;
-      long i;
-      bool complete = true;
+      char roles[64];
+      int arity = 0;
+      int role_count = 0;
+      size_t j;
+      int a;
 
-      if (strncmp (line, "BWRAP_OPTION(", prefix) != 0)
+      while (*p == ' ' || *p == '\t')
+        p++;
+      if (strncmp (p, "BWRAP_OPTION", strlen ("BWRAP_OPTION")) != 0)
         continue;
-      p = strchr (line + prefix, ',');
-      if (p == NULL || (p = strchr (p + 1, '"')) == NULL)
-        continue;
-      name_start = p + 1;
-      name_end = strchr (name_start, '"');
-      if (name_end == NULL || name_end - name_start < 3 ||
-          name_start[0] != '-' || name_start[1] != '-' ||
-          (size_t) (name_end - name_start - 2) >= sizeof (name))
-        continue;
-      memcpy (name, name_start + 2, (size_t) (name_end - name_start - 2));
-      name[name_end - name_start - 2] = '\0';
-      p = strchr (name_end, ',');
-      if (p == NULL)
-        continue;
-      arity = strtol (p + 1, &end, 10);
-      if (end == p + 1 || arity < 0)
+      rows++;
+      if (!parse_catalog_option (p, name, sizeof (name), &arity,
+                                 roles, sizeof (roles)))
+        {
+          unparsable++;
+          printf ("# unparsable catalog row: %s", p);
+          continue;
+        }
+
+      for (j = 0; j < n_expected; j++)
+        if (strcmp (expected[j].name, name) == 0)
+          break;
+      if (j == n_expected)
+        {
+          unmatched++;
+          printf ("# catalog option %s has no expected entry\n", name);
+          continue;
+        }
+      if (matched[j])
+        {
+          duplicates++;
+          printf ("# catalog option %s appears more than once\n", name);
+          continue;
+        }
+      matched[j] = true;
+
+      snprintf (what, sizeof (what), "%s has arity %d", name, expected[j].arity);
+      check (arity == expected[j].arity, what);
+      if (arity != expected[j].arity)
         continue;
 
-      options++;
-      for (i = 0; i < arity; i++)
-        if (bwrap_config_option_arg_role (name, (int) i) == BWRAP_ARG_ROLE_NONE)
-          complete = false;
-      snprintf (what, sizeof (what),
-                "%s gives every argument below its arity a role", name);
-      check (complete, what);
-      snprintf (what, sizeof (what), "%s has no role at its arity", name);
-      check (bwrap_config_option_arg_role (name, (int) arity) == BWRAP_ARG_ROLE_NONE,
-             what);
+      {
+        const char *q = roles;
+
+        while (*q != '\0')
+          {
+            while (*q == ' ')
+              q++;
+            if (*q == '\0')
+              break;
+            role_count++;
+            while (*q != '\0' && *q != ' ')
+              q++;
+          }
+      }
+      snprintf (what, sizeof (what), "%s lists one role per argument", name);
+      check (role_count == arity, what);
+
+      for (a = 0; a < expected[j].arity; a++)
+        {
+          const char *q = roles;
+          const char *token_start;
+          const char *token_end;
+          const char *expected_name = arg_role_name (expected[j].roles[a]);
+          int index;
+
+          for (index = 0; index < a; index++)
+            {
+              while (*q != '\0' && *q != ' ')
+                q++;
+              while (*q == ' ')
+                q++;
+            }
+          token_start = q;
+          while (*q != '\0' && *q != ' ')
+            q++;
+          token_end = q;
+
+          snprintf (what, sizeof (what),
+                    "%s argument %d is %s in the roles string", name, a, expected_name);
+          check ((size_t) (token_end - token_start) == strlen (expected_name) &&
+                 memcmp (token_start, expected_name, strlen (expected_name)) == 0,
+                 what);
+          snprintf (what, sizeof (what), "%s argument %d has role %s", name, a, expected_name);
+          check (bwrap_config_option_arg_role (name, a) == expected[j].roles[a], what);
+        }
     }
 
+  for (i = 0; i < n_expected; i++)
+    if (!matched[i])
+      {
+        missing++;
+        printf ("# expected option %s is not in the catalog\n", expected[i].name);
+      }
+
   fclose (f);
-  check (options > 50, "the completeness test saw every catalog option");
+  check (unparsable == 0, "every catalog option row parses");
+  check (rows == 64, "the catalog contains exactly 64 options");
+  check (n_expected == 64, "the expected table contains 64 options");
+  check (unmatched == 0, "every catalog option has an expected entry");
+  check (duplicates == 0, "no catalog option appears twice");
+  check (missing == 0, "every expected option is in the catalog");
 }
 
 /* A sandbox started with a liveness descriptor must be torn down as soon as

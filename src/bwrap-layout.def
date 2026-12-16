@@ -3,9 +3,11 @@
  * the sandbox's own tree and its environment. A launcher that composes a
  * sandbox from a user's request together with its own identity and
  * privilege settings accepts exactly these from the user
- * (bwrap_config_option_class). Every option not listed here is
- * privileged, including options added to bwrap-config.def later: a new
- * option is refused by such launchers until it is classified here.
+ * (bwrap_config_option_class). Every option not listed here or in
+ * src/bwrap-environment.def is privileged, including options added to
+ * bwrap-config.def later: a new option is refused by such launchers until
+ * it is classified. The top-level source selectors (--from, --writable)
+ * are fields rather than options and classify as UNKNOWN.
  *
  * Deliberately absent: uid/gid and the identity namespaces (user, pid, ipc,
  * uts, cgroup), cap-add/cap-drop, seccomp, labels, lock-file, proc/dev and
