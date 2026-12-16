@@ -147,6 +147,34 @@ BWRAP_API BwrapOptionClass bwrap_config_option_class (const char *name);
 
 BWRAP_API BwrapConfigField bwrap_config_field_id (const char *name);
 
+/* Typed role of one argument of an option of a configuration mapping,
+ * named as in `options` (without leading dashes). The role says how the
+ * launcher may treat the argument: HOST_PATH names a path resolved on the
+ * host (a bind source, a writable layer directory, a checked file),
+ * SANDBOX_PATH a path inside the sandbox (destinations, mount points,
+ * chdir), LINK_TARGET a symlink's target, FD a descriptor in the invoking
+ * process, VALUE a literal value (environment value, hostname, labels),
+ * NAME an identifier (environment variable or capability name), MODE an
+ * octal mode, SIZE a byte count and NUMBER a uid or gid. NONE is returned
+ * for a flag, an out-of-range index, an unknown option, or a malformed
+ * name. */
+typedef enum
+{
+  BWRAP_ARG_ROLE_NONE = 0,
+  BWRAP_ARG_ROLE_HOST_PATH,
+  BWRAP_ARG_ROLE_SANDBOX_PATH,
+  BWRAP_ARG_ROLE_LINK_TARGET,
+  BWRAP_ARG_ROLE_FD,
+  BWRAP_ARG_ROLE_VALUE,
+  BWRAP_ARG_ROLE_NAME,
+  BWRAP_ARG_ROLE_MODE,
+  BWRAP_ARG_ROLE_SIZE,
+  BWRAP_ARG_ROLE_NUMBER,
+} BwrapArgRole;
+
+BWRAP_API BwrapArgRole bwrap_config_option_arg_role (const char *name,
+                                                     int         index);
+
 /* Validate configuration syntax without applying operations or accessing
  * resources. The option validator returns 1 for an unknown option name so
  * a frontend can check its own options. Both return 0 on success and -1

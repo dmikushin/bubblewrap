@@ -90,7 +90,7 @@ typedef enum
 typedef enum
 {
   OPTION_UNKNOWN = 0,
-#define BWRAP_OPTION(id, name, arity, arguments, scope, description) OPTION_##id,
+#define BWRAP_OPTION(id, name, arity, arguments, roles, scope, description) OPTION_##id,
 #define BWRAP_FIELD(id, name, type, description)
 #include "bwrap-config.def"
 #undef BWRAP_FIELD
@@ -103,13 +103,14 @@ typedef struct
   const char *name;
   int arity;
   const char *arguments;
+  const char *roles;
   ConfigOptionScope scope;
   const char *description;
 } ConfigOption;
 
 static const ConfigOption config_options[] = {
-#define BWRAP_OPTION(id, name, arity, arguments, scope, description) \
-  { OPTION_##id, name, arity, arguments, CONFIG_##scope, description },
+#define BWRAP_OPTION(id, name, arity, arguments, roles, scope, description) \
+  { OPTION_##id, name, arity, arguments, roles, CONFIG_##scope, description },
 #define BWRAP_FIELD(id, name, type, description)
 #include "bwrap-config.def"
 #undef BWRAP_FIELD
@@ -152,13 +153,69 @@ bwrap_config_option_class (const char *name)
   return BWRAP_OPTION_CLASS_PRIVILEGED;
 }
 
+static const struct
+{
+  const char *name;
+  BwrapArgRole role;
+} arg_role_names[] = {
+  { "HOST_PATH", BWRAP_ARG_ROLE_HOST_PATH },
+  { "SANDBOX_PATH", BWRAP_ARG_ROLE_SANDBOX_PATH },
+  { "LINK_TARGET", BWRAP_ARG_ROLE_LINK_TARGET },
+  { "FD", BWRAP_ARG_ROLE_FD },
+  { "VALUE", BWRAP_ARG_ROLE_VALUE },
+  { "NAME", BWRAP_ARG_ROLE_NAME },
+  { "MODE", BWRAP_ARG_ROLE_MODE },
+  { "SIZE", BWRAP_ARG_ROLE_SIZE },
+  { "NUMBER", BWRAP_ARG_ROLE_NUMBER },
+};
+
+BwrapArgRole
+bwrap_config_option_arg_role (const char *name, int index)
+{
+  const ConfigOption *option;
+  const char *p;
+  char spelling[64];
+  int i;
+
+  if (name == NULL || index < 0 || name[0] == '-' ||
+      snprintf (spelling, sizeof (spelling), "--%s", name) >= (int) sizeof (spelling))
+    return BWRAP_ARG_ROLE_NONE;
+
+  option = config_option_lookup (spelling, strlen (spelling));
+  if (option == NULL || index >= option->arity)
+    return BWRAP_ARG_ROLE_NONE;
+
+  p = option->roles;
+  for (i = 0; ; i++)
+    {
+      const char *end = p;
+      size_t len;
+      size_t j;
+
+      while (*end != '\0' && *end != ' ')
+        end++;
+      len = end - p;
+      if (i == index)
+        {
+          for (j = 0; j < sizeof (arg_role_names) / sizeof (arg_role_names[0]); j++)
+            if (strlen (arg_role_names[j].name) == len &&
+                memcmp (arg_role_names[j].name, p, len) == 0)
+              return arg_role_names[j].role;
+          return BWRAP_ARG_ROLE_NONE;
+        }
+      if (*end == '\0')
+        return BWRAP_ARG_ROLE_NONE;
+      p = end + 1;
+    }
+}
+
 BwrapConfigField
 bwrap_config_field_id (const char *name)
 {
   if (name == NULL)
     return BWRAP_CONFIG_FIELD_UNKNOWN;
 
-#define BWRAP_OPTION(id, name, arity, arguments, scope, description)
+#define BWRAP_OPTION(id, name, arity, arguments, roles, scope, description)
 #define BWRAP_FIELD(id, spelling, type, description) \
   if (strcmp (name, spelling) == 0) return BWRAP_CONFIG_FIELD_##id;
 #include "bwrap-config.def"

@@ -415,6 +415,8 @@ if(BWRAP_TESTS)
   endforeach()
   target_link_libraries(test-utils PRIVATE bwrap_static)
   target_link_libraries(test-libbwrap PRIVATE bwrap_static)
+  target_compile_definitions(test-libbwrap PRIVATE
+    BWRAP_SOURCE_DIR="${CMAKE_CURRENT_SOURCE_DIR}")
 
   find_program(BASH_PROGRAM bash REQUIRED)
   if(BWRAP_PYTHON STREQUAL "")

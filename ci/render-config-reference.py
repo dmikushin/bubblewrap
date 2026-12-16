@@ -15,8 +15,19 @@ STRING = r'("(?:[^"\\]|\\.)*")'
 IDENTIFIER = r"([A-Z][A-Z0-9_]*)"
 OPTION = re.compile(
     rf"BWRAP_OPTION\(\s*{IDENTIFIER}\s*,\s*{STRING}\s*,\s*(\d+)\s*,\s*"
-    rf"{STRING}\s*,\s*{IDENTIFIER}\s*,\s*{STRING}\s*\)"
+    rf"{STRING}\s*,\s*{STRING}\s*,\s*{IDENTIFIER}\s*,\s*{STRING}\s*\)"
 )
+ARG_ROLES = {
+    "HOST_PATH",
+    "SANDBOX_PATH",
+    "LINK_TARGET",
+    "FD",
+    "VALUE",
+    "NAME",
+    "MODE",
+    "SIZE",
+    "NUMBER",
+}
 FIELD = re.compile(
     rf"BWRAP_FIELD\(\s*{IDENTIFIER}\s*,\s*{STRING}\s*,\s*{STRING}\s*,\s*{STRING}\s*\)"
 )
@@ -40,12 +51,18 @@ def catalog_entries(path):
                 raise ValueError(f"Duplicate configuration field: {name}")
             fields[name] = (kind, description)
         elif option:
-            _, name, arity, arguments, scope, description = option.groups()
-            name, arguments, description = map(ast.literal_eval, (name, arguments, description))
+            _, name, arity, arguments, roles, scope, description = option.groups()
+            name, arguments, roles, description = map(
+                ast.literal_eval, (name, arguments, roles, description))
             if name in options:
                 raise ValueError(f"Duplicate option: {name}")
             if len(arguments.split()) != int(arity):
                 raise ValueError(f"{name}: argument labels do not match arity {arity}")
+            if len(roles.split()) != int(arity):
+                raise ValueError(f"{name}: argument roles do not match arity {arity}")
+            for role in roles.split():
+                if role not in ARG_ROLES:
+                    raise ValueError(f"{name}: unknown argument role {role}")
             if scope not in {"OPERATION", "MODIFIER", "CONTROL", "SOURCE"}:
                 raise ValueError(f"{name}: unknown option scope {scope}")
             options[name] = (arguments, scope, description)

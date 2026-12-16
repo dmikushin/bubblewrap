@@ -392,6 +392,130 @@ test_option_classes (void)
   check (bwrap_config_option_class (NULL) == BWRAP_OPTION_CLASS_UNKNOWN, "NULL is unknown");
 }
 
+static void
+test_argument_roles (void)
+{
+  check (bwrap_config_option_arg_role ("bind", 0) == BWRAP_ARG_ROLE_HOST_PATH,
+         "bind's source is a host path");
+  check (bwrap_config_option_arg_role ("bind", 1) == BWRAP_ARG_ROLE_SANDBOX_PATH,
+         "bind's destination is a sandbox path");
+  check (bwrap_config_option_arg_role ("symlink", 0) == BWRAP_ARG_ROLE_LINK_TARGET,
+         "symlink's target is a link target");
+  check (bwrap_config_option_arg_role ("symlink", 1) == BWRAP_ARG_ROLE_SANDBOX_PATH,
+         "symlink's destination is a sandbox path");
+  check (bwrap_config_option_arg_role ("setenv", 0) == BWRAP_ARG_ROLE_NAME,
+         "setenv's variable name is a name");
+  check (bwrap_config_option_arg_role ("setenv", 1) == BWRAP_ARG_ROLE_VALUE,
+         "setenv's value is a value");
+  check (bwrap_config_option_arg_role ("tmpfs", 0) == BWRAP_ARG_ROLE_SANDBOX_PATH,
+         "tmpfs's mount point is a sandbox path");
+  check (bwrap_config_option_arg_role ("file", 0) == BWRAP_ARG_ROLE_FD,
+         "file's descriptor is a descriptor");
+  check (bwrap_config_option_arg_role ("file", 1) == BWRAP_ARG_ROLE_SANDBOX_PATH,
+         "file's destination is a sandbox path");
+  check (bwrap_config_option_arg_role ("chmod", 0) == BWRAP_ARG_ROLE_MODE,
+         "chmod's mode is a mode");
+  check (bwrap_config_option_arg_role ("chmod", 1) == BWRAP_ARG_ROLE_SANDBOX_PATH,
+         "chmod's path is a sandbox path");
+  check (bwrap_config_option_arg_role ("dev-bind", 0) == BWRAP_ARG_ROLE_HOST_PATH,
+         "dev-bind's source is a host path");
+  check (bwrap_config_option_arg_role ("dev-bind", 1) == BWRAP_ARG_ROLE_SANDBOX_PATH,
+         "dev-bind's destination is a sandbox path");
+  check (bwrap_config_option_arg_role ("chdir", 0) == BWRAP_ARG_ROLE_SANDBOX_PATH,
+         "chdir's directory is a sandbox path");
+  check (bwrap_config_option_arg_role ("hostname", 0) == BWRAP_ARG_ROLE_VALUE,
+         "hostname is a value");
+  check (bwrap_config_option_arg_role ("uid", 0) == BWRAP_ARG_ROLE_NUMBER,
+         "uid is a number");
+  check (bwrap_config_option_arg_role ("cap-add", 0) == BWRAP_ARG_ROLE_NAME,
+         "cap-add's capability is a name");
+  check (bwrap_config_option_arg_role ("perms", 0) == BWRAP_ARG_ROLE_MODE,
+         "perms is a mode");
+  check (bwrap_config_option_arg_role ("size", 0) == BWRAP_ARG_ROLE_SIZE,
+         "size is a size");
+  check (bwrap_config_option_arg_role ("check", 0) == BWRAP_ARG_ROLE_HOST_PATH,
+         "check's file is a host path");
+  check (bwrap_config_option_arg_role ("writable", 0) == BWRAP_ARG_ROLE_HOST_PATH,
+         "writable's directory is a host path");
+  check (bwrap_config_option_arg_role ("bind", 2) == BWRAP_ARG_ROLE_NONE,
+         "an index past the arity has no role");
+  check (bwrap_config_option_arg_role ("bind", -1) == BWRAP_ARG_ROLE_NONE,
+         "a negative index has no role");
+  check (bwrap_config_option_arg_role ("help", 0) == BWRAP_ARG_ROLE_NONE,
+         "a flag takes no role");
+  check (bwrap_config_option_arg_role ("--bind", 0) == BWRAP_ARG_ROLE_NONE,
+         "names carry no dashes");
+  check (bwrap_config_option_arg_role ("no-such-option", 0) == BWRAP_ARG_ROLE_NONE,
+         "an unknown option has no role");
+  check (bwrap_config_option_arg_role (NULL, 0) == BWRAP_ARG_ROLE_NONE,
+         "NULL has no role");
+}
+
+/* Every option in the catalog that takes arguments must give each of them a
+ * role, read back by the name a launcher would use. */
+static void
+test_all_option_arguments_have_roles (void)
+{
+  FILE *f;
+  char line[4096];
+  char path[4096];
+  char what[160];
+  int options = 0;
+  const size_t prefix = strlen ("BWRAP_OPTION(");
+
+  snprintf (path, sizeof (path), "%s/src/bwrap-config.def", BWRAP_SOURCE_DIR);
+  f = fopen (path, "r");
+  check (f != NULL, "the option catalog can be opened");
+  if (f == NULL)
+    return;
+
+  while (fgets (line, sizeof (line), f) != NULL)
+    {
+      const char *p;
+      const char *name_start;
+      const char *name_end;
+      char name[64];
+      char *end;
+      long arity;
+      long i;
+      bool complete = true;
+
+      if (strncmp (line, "BWRAP_OPTION(", prefix) != 0)
+        continue;
+      p = strchr (line + prefix, ',');
+      if (p == NULL || (p = strchr (p + 1, '"')) == NULL)
+        continue;
+      name_start = p + 1;
+      name_end = strchr (name_start, '"');
+      if (name_end == NULL || name_end - name_start < 3 ||
+          name_start[0] != '-' || name_start[1] != '-' ||
+          (size_t) (name_end - name_start - 2) >= sizeof (name))
+        continue;
+      memcpy (name, name_start + 2, (size_t) (name_end - name_start - 2));
+      name[name_end - name_start - 2] = '\0';
+      p = strchr (name_end, ',');
+      if (p == NULL)
+        continue;
+      arity = strtol (p + 1, &end, 10);
+      if (end == p + 1 || arity < 0)
+        continue;
+
+      options++;
+      for (i = 0; i < arity; i++)
+        if (bwrap_config_option_arg_role (name, (int) i) == BWRAP_ARG_ROLE_NONE)
+          complete = false;
+      snprintf (what, sizeof (what),
+                "%s gives every argument below its arity a role", name);
+      check (complete, what);
+      snprintf (what, sizeof (what), "%s has no role at its arity", name);
+      check (bwrap_config_option_arg_role (name, (int) arity) == BWRAP_ARG_ROLE_NONE,
+             what);
+    }
+
+  fclose (f);
+  check (options > 50, "the completeness test saw every catalog option");
+}
+
 /* A sandbox started with a liveness descriptor must be torn down as soon as
  * the last copy of the write end is closed, and must keep running while it
  * is open. */
@@ -467,6 +591,8 @@ main (void)
   test_sandbox_is_isolated_from_the_caller ();
   test_unshare_flags_are_individual ();
   test_option_classes ();
+  test_argument_roles ();
+  test_all_option_arguments_have_roles ();
   test_liveness_descriptor ();
 
   printf ("1..%d\n", checks);
