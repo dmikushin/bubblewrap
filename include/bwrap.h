@@ -171,9 +171,19 @@ BWRAP_API int bwrap_config_validate_command (int               argc,
  *
  * Every destination, and every symlink met while resolving one, resolves
  * inside the sandbox: ".." stops at its root and an absolute link target is
- * taken from its root, as when the sandbox runs. No destination reaches the
- * host's file system, but a symlink one operation creates does redirect a
- * later operation's destination within the sandbox. */
+ * taken from its root, as when the sandbox runs. A destination therefore
+ * never resolves outside the sandbox's root; it reaches the host's file
+ * system only through what an operation has bound there from the host.
+ *
+ * Within the sandbox, though, destinations are resolved at the time of
+ * their operation, through every symlink the earlier operations created:
+ * the target of --symlink (a link target, not a host path) is as relevant
+ * as its destination. After `--symlink /run /x --symlink /etc /x/agent`, a
+ * later `--tmpfs /run/agent` mounts on /etc. A launcher that adds its own
+ * mounts after a user's operations cannot rely on that position to place
+ * them: it must keep the user's operations from creating a symlink at or
+ * above its reserved destinations, and treat --symlink's target as a path
+ * in its checks. */
 
 /* Called when the parser meets an option it does not know. Return 0 when
  * the option was handled, with *consumed set to the number of arguments

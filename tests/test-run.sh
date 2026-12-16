@@ -78,12 +78,17 @@ echo "ok - a missing relative -try source binds nothing"
 # reach it. Whether bwrap then refuses or acts inside the sandbox, the host
 # directory keeps its mode and gains nothing.
 mkdir -m 700 host-target
-for dest in /../oldroot${tempdir}/host-target /y; do
-    $BWRAP $BWRAP_RO_HOST_ARGS --symlink /oldroot${tempdir}/host-target /y \
-        --chmod 0777 "$dest" true || true
-    $BWRAP $BWRAP_RO_HOST_ARGS --symlink ../oldroot${tempdir}/host-target /y \
-        --chmod 0777 "$dest" true || true
-    test "$(stat -c %a host-target)" = 700
+# /missing/../y: a ".." climbing out of a directory that does not exist must
+# still read the symlink it climbs back to.
+for dest in /../oldroot${tempdir}/host-target /y /missing/../y; do
+    for target in /oldroot${tempdir}/host-target ../oldroot${tempdir}/host-target; do
+        $BWRAP $BWRAP_RO_HOST_ARGS --symlink "$target" /y \
+            --chmod 0777 "$dest" true || true
+        test "$(stat -c %a host-target)" = 700
+        $BWRAP $BWRAP_RO_HOST_ARGS --symlink "$target" /y \
+            --dir "$dest/made-through" --symlink /etc/shadow "$dest/linked-through" true || true
+        test -z "$(ls -A host-target)"
+    done
 done
 $BWRAP $BWRAP_RO_HOST_ARGS --dir /../oldroot${tempdir}/host-target/made \
     --symlink /etc/shadow /../oldroot${tempdir}/host-target/link \

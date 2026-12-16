@@ -877,10 +877,14 @@ drop_privs (bool keep_requested_caps,
  * resolve against the base tmpfs and so reach /oldroot: --chmod, --dir and
  * --symlink would change the host. Here every symlink found is read and
  * interpreted with /newroot as its root, and ".." stops at /newroot, the
- * way the path resolves once the sandbox runs. The result is "/newroot/"
- * followed by a path whose existing components are not symlinks; the
- * components that do not exist yet are kept, ".." among them applied
- * lexically, for the caller to create. FOLLOW_LAST says whether a symlink
+ * way the path resolves once the sandbox runs. Every component is looked
+ * up, also after one that does not exist: a ".." can climb back out of a
+ * missing directory into an existing one, where a symlink must be read
+ * again. The result is "/newroot/" followed by a path whose existing
+ * components are not symlinks; the components that do not exist yet are
+ * kept, ".." among them applied lexically, for the caller to create. An
+ * empty symlink resolves to nothing (ENOENT), as in the kernel. FOLLOW_LAST
+ * says whether a symlink
  * in the last component is followed: every operation acts on its target
  * except --symlink, which creates the link itself.
  *
@@ -893,7 +897,6 @@ resolve_newroot_path (const char *path,
   cleanup_free char *pending = xstrdup (path);
   size_t pos = 0;
   int links = 0;
-  bool missing = FALSE;
 
   for (;;)
     {
@@ -927,43 +930,48 @@ resolve_newroot_path (const char *path,
 
       next = strconcat3 (resolved, "/", component);
 
-      if (!missing)
-        {
-          cleanup_free char *location = strconcat ("/newroot", next);
-          bool last = rest[strspn (rest, "/")] == '\0';
-          struct stat st;
+      {
+        cleanup_free char *location = strconcat ("/newroot", next);
+        bool last = rest[strspn (rest, "/")] == '\0';
+        struct stat st;
 
-          if (lstat (location, &st) != 0)
-            {
-              if (errno != ENOENT && errno != ENOTDIR)
+        if (lstat (location, &st) != 0)
+          {
+            /* Not there (yet): kept for the caller to create. */
+            if (errno != ENOENT && errno != ENOTDIR)
+              return NULL;
+          }
+        else if (S_ISLNK (st.st_mode) && (follow_last || !last))
+          {
+            cleanup_free char *target = NULL;
+            char *expanded;
+
+            if (++links > MAX_SETUP_SYMLINKS)
+              {
+                errno = ELOOP;
                 return NULL;
-              missing = TRUE;
-            }
-          else if (S_ISLNK (st.st_mode) && (follow_last || !last))
-            {
-              cleanup_free char *target = NULL;
-              char *expanded;
+              }
 
-              if (++links > MAX_SETUP_SYMLINKS)
-                {
-                  errno = ELOOP;
-                  return NULL;
-                }
+            target = readlink_malloc (location);
+            if (target == NULL)
+              return NULL;
 
-              target = readlink_malloc (location);
-              if (target == NULL)
+            if (target[0] == '\0')
+              {
+                errno = ENOENT;
                 return NULL;
+              }
 
-              if (target[0] == '/')
-                resolved[0] = '\0';
+            if (target[0] == '/')
+              resolved[0] = '\0';
 
-              expanded = strconcat (target, rest);
-              free (pending);
-              pending = expanded;
-              pos = 0;
-              continue;
-            }
-        }
+            expanded = strconcat (target, rest);
+            free (pending);
+            pending = expanded;
+            pos = 0;
+            continue;
+          }
+      }
 
       free (resolved);
       resolved = steal_pointer (&next);
