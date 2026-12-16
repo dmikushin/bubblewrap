@@ -159,6 +159,22 @@ BWRAP_API int bwrap_config_validate_command (int               argc,
                                              const char *const argv[],
                                              char            **error);
 
+/* Where paths are resolved, for a launcher that checks them.
+ *
+ * A source of --bind, --ro-bind, --dev-bind and their -try forms is a host
+ * path. Bwrap resolves it with realpath() in its own setup process, against
+ * the invoking working directory, before any mount; a -try source that does
+ * not exist skips the operation. The setup process has its own descriptor
+ * table, so a magic link such as /proc/self/fd/N or /dev/fd/N names one of
+ * bwrap's descriptors, not the launcher's: a launcher that checks the host
+ * paths it passes must refuse such links or pass the path they resolve to.
+ *
+ * Every destination, and every symlink met while resolving one, resolves
+ * inside the sandbox: ".." stops at its root and an absolute link target is
+ * taken from its root, as when the sandbox runs. No destination reaches the
+ * host's file system, but a symlink one operation creates does redirect a
+ * later operation's destination within the sandbox. */
+
 /* Called when the parser meets an option it does not know. Return 0 when
  * the option was handled, with *consumed set to the number of arguments
  * that follow it and belong to it; return 1 when the option is not the

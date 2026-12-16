@@ -8,7 +8,7 @@ srcd=$(cd $(dirname "$0") && pwd)
 
 bn=$(basename "$0")
 
-echo "1..63"
+echo "1..65"
 
 # Test help
 ${BWRAP} --help > help.txt
@@ -72,6 +72,32 @@ mkdir try-source; touch try-source/marker
 $RUN --ro-bind-try etc /tmp/x sh -c '! test -e /tmp/x'
 $RUN --ro-bind-try try-source /tmp/x test -e /tmp/x/marker
 echo "ok - a missing relative -try source binds nothing"
+
+# Destinations resolve inside the sandbox. Setup runs where /oldroot is the
+# host's root; a "..", or a symlink an earlier operation created, must not
+# reach it. Whether bwrap then refuses or acts inside the sandbox, the host
+# directory keeps its mode and gains nothing.
+mkdir -m 700 host-target
+for dest in /../oldroot${tempdir}/host-target /y; do
+    $BWRAP $BWRAP_RO_HOST_ARGS --symlink /oldroot${tempdir}/host-target /y \
+        --chmod 0777 "$dest" true || true
+    $BWRAP $BWRAP_RO_HOST_ARGS --symlink ../oldroot${tempdir}/host-target /y \
+        --chmod 0777 "$dest" true || true
+    test "$(stat -c %a host-target)" = 700
+done
+$BWRAP $BWRAP_RO_HOST_ARGS --dir /../oldroot${tempdir}/host-target/made \
+    --symlink /etc/shadow /../oldroot${tempdir}/host-target/link \
+    --symlink ../oldroot${tempdir}/host-target /y --dir /y/through-link \
+    test -d /oldroot${tempdir}/host-target/made
+test -z "$(ls -A host-target)"
+echo "ok - --chmod, --dir and --symlink destinations stay in the sandbox"
+
+# An absolute symlink target is taken from the sandbox's root, as when the
+# sandbox runs, so a later destination through it lands there.
+mkdir bind-source; touch bind-source/marker
+$RUN --dir /tmp/real --symlink /tmp/real /tmp/link --ro-bind bind-source /tmp/link \
+    test -e /tmp/real/marker
+echo "ok - a destination through an absolute symlink resolves in the sandbox"
 
 # Test devices
 $RUN --unshare-pid --dev /dev ls -al /dev/{stdin,stdout,stderr,null,random,urandom,fd,core} >/dev/null

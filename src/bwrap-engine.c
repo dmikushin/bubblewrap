@@ -866,12 +866,110 @@ drop_privs (bool keep_requested_caps,
     die_with_error ("can't set dumpable");
 }
 
+/* The most symlinks one path may traverse, as the kernel's MAXSYMLINKS. */
+#define MAX_SETUP_SYMLINKS 40
+
+/* Resolve PATH, a path in the sandbox, to where it is during setup.
+ *
+ * Setup runs in the base tmpfs, where the new root is /newroot and the
+ * host's root is /oldroot. Handing "/newroot/PATH" to the kernel would let
+ * a "..", an absolute symlink, or a symlink an earlier --symlink created
+ * resolve against the base tmpfs and so reach /oldroot: --chmod, --dir and
+ * --symlink would change the host. Here every symlink found is read and
+ * interpreted with /newroot as its root, and ".." stops at /newroot, the
+ * way the path resolves once the sandbox runs. The result is "/newroot/"
+ * followed by a path whose existing components are not symlinks; the
+ * components that do not exist yet are kept, ".." among them applied
+ * lexically, for the caller to create. FOLLOW_LAST says whether a symlink
+ * in the last component is followed: every operation acts on its target
+ * except --symlink, which creates the link itself.
+ *
+ * Returns NULL with errno set on failure. */
 static char *
-get_newroot_path (const char *path)
+resolve_newroot_path (const char *path,
+                      bool        follow_last)
 {
-  while (*path == '/')
-    path++;
-  return strconcat ("/newroot/", path);
+  cleanup_free char *resolved = xstrdup ("");
+  cleanup_free char *pending = xstrdup (path);
+  size_t pos = 0;
+  int links = 0;
+  bool missing = FALSE;
+
+  for (;;)
+    {
+      cleanup_free char *component = NULL;
+      cleanup_free char *next = NULL;
+      const char *rest;
+      size_t len;
+
+      while (pending[pos] == '/')
+        pos++;
+      if (pending[pos] == '\0')
+        break;
+
+      len = strcspn (pending + pos, "/");
+      component = xcalloc (len + 1);
+      memcpy (component, pending + pos, len);
+      pos += len;
+      rest = pending + pos;
+
+      if (strcmp (component, ".") == 0)
+        continue;
+
+      if (strcmp (component, "..") == 0)
+        {
+          char *slash = strrchr (resolved, '/');
+
+          if (slash != NULL)
+            *slash = '\0';
+          continue;
+        }
+
+      next = strconcat3 (resolved, "/", component);
+
+      if (!missing)
+        {
+          cleanup_free char *location = strconcat ("/newroot", next);
+          bool last = rest[strspn (rest, "/")] == '\0';
+          struct stat st;
+
+          if (lstat (location, &st) != 0)
+            {
+              if (errno != ENOENT && errno != ENOTDIR)
+                return NULL;
+              missing = TRUE;
+            }
+          else if (S_ISLNK (st.st_mode) && (follow_last || !last))
+            {
+              cleanup_free char *target = NULL;
+              char *expanded;
+
+              if (++links > MAX_SETUP_SYMLINKS)
+                {
+                  errno = ELOOP;
+                  return NULL;
+                }
+
+              target = readlink_malloc (location);
+              if (target == NULL)
+                return NULL;
+
+              if (target[0] == '/')
+                resolved[0] = '\0';
+
+              expanded = strconcat (target, rest);
+              free (pending);
+              pending = expanded;
+              pos = 0;
+              continue;
+            }
+        }
+
+      free (resolved);
+      resolved = steal_pointer (&next);
+    }
+
+  return strconcat ("/newroot/", resolved[0] == '/' ? resolved + 1 : resolved);
 }
 
 static void
@@ -1200,7 +1298,15 @@ setup_newroot (bool unshare_pid,
             }
         }
 
-      if (op->dest &&
+      /* The hostname operation keeps its name in dest; it is not a path. */
+      if (op->dest && op->type != SETUP_SET_HOSTNAME)
+        {
+          dest = resolve_newroot_path (op->dest, op->type != SETUP_MAKE_SYMLINK);
+          if (dest == NULL)
+            die_with_error ("Can't resolve %s in the sandbox", op->dest);
+        }
+
+      if (dest != NULL &&
           (op->flags & NO_CREATE_DEST) == 0)
         {
           unsigned parent_mode = 0755;
@@ -1217,7 +1323,6 @@ setup_newroot (bool unshare_pid,
               (op->perms & 0007) == 0)
             parent_mode &= ~0005U;
 
-          dest = get_newroot_path (op->dest);
           if (mkdir_with_parents (dest, parent_mode, FALSE) != 0)
             die_with_error ("Can't mkdir parents for %s", op->dest);
         }
@@ -1399,11 +1504,6 @@ setup_newroot (bool unshare_pid,
           break;
 
         case SETUP_CHMOD:
-          assert (op->dest != NULL);
-          /* We used NO_CREATE_DEST so we have to use get_newroot_path()
-           * explicitly */
-          assert (dest == NULL);
-          dest = get_newroot_path (op->dest);
           assert (dest != NULL);
           assert (op->perms >= 0);
           assert (op->perms <= 07777);
