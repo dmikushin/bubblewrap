@@ -150,6 +150,11 @@ bwrap_config_option_class (const char *name)
 #include "bwrap-layout.def"
 #undef BWRAP_LAYOUT
 
+#define BWRAP_ENVIRONMENT(environment) \
+  if (option->id == OPTION_##environment) return BWRAP_OPTION_CLASS_ENVIRONMENT;
+#include "bwrap-environment.def"
+#undef BWRAP_ENVIRONMENT
+
   return BWRAP_OPTION_CLASS_PRIVILEGED;
 }
 

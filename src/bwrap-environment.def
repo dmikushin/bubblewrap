@@ -1,0 +1,17 @@
+/* SPDX-License-Identifier: LGPL-2.0-or-later */
+/* The operations that shape the sandbox's environment without touching the
+ * launcher's identity (uid, gid, user namespace, capabilities, seccomp, file
+ * descriptors) or lifetime (pid namespace, die-with-parent). A launcher that
+ * composes a sandbox for an agent accepts these from the user so that the
+ * agent gets a suitable environment: a working directory, network access, a
+ * hostname, device nodes such as GPUs, and a message queue
+ * (bwrap_config_option_class). Everything not listed here or in
+ * src/bwrap-layout.def is privileged, including options added to
+ * bwrap-config.def later. */
+BWRAP_ENVIRONMENT(CHDIR)        /* Working directory inside the sandbox. */
+BWRAP_ENVIRONMENT(SHARE_NET)    /* Retains the host network namespace. */
+BWRAP_ENVIRONMENT(UNSHARE_NET)  /* Gives the sandbox its own network namespace. */
+BWRAP_ENVIRONMENT(HOSTNAME)     /* Sets the sandbox's UTS hostname. */
+BWRAP_ENVIRONMENT(DEV_BIND)     /* Exposes host devices such as GPUs to the sandbox. */
+BWRAP_ENVIRONMENT(DEV_BIND_TRY) /* Device bind that ignores a missing host path. */
+BWRAP_ENVIRONMENT(MQUEUE)       /* Mounts a POSIX message queue inside the sandbox. */

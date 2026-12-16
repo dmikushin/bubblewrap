@@ -381,7 +381,15 @@ test_option_classes (void)
   check (bwrap_config_option_class ("setenv") == BWRAP_OPTION_CLASS_LAYOUT, "setenv is layout");
   check (bwrap_config_option_class ("uid") == BWRAP_OPTION_CLASS_PRIVILEGED, "uid is privileged");
   check (bwrap_config_option_class ("cap-add") == BWRAP_OPTION_CLASS_PRIVILEGED, "cap-add is privileged");
-  check (bwrap_config_option_class ("dev-bind") == BWRAP_OPTION_CLASS_PRIVILEGED, "dev-bind is privileged");
+  check (bwrap_config_option_class ("seccomp") == BWRAP_OPTION_CLASS_PRIVILEGED, "seccomp is privileged");
+  check (bwrap_config_option_class ("unshare-pid") == BWRAP_OPTION_CLASS_PRIVILEGED, "unshare-pid is privileged");
+  check (bwrap_config_option_class ("dev-bind") == BWRAP_OPTION_CLASS_ENVIRONMENT, "dev-bind is environment");
+  check (bwrap_config_option_class ("dev-bind-try") == BWRAP_OPTION_CLASS_ENVIRONMENT, "dev-bind-try is environment");
+  check (bwrap_config_option_class ("chdir") == BWRAP_OPTION_CLASS_ENVIRONMENT, "chdir is environment");
+  check (bwrap_config_option_class ("share-net") == BWRAP_OPTION_CLASS_ENVIRONMENT, "share-net is environment");
+  check (bwrap_config_option_class ("unshare-net") == BWRAP_OPTION_CLASS_ENVIRONMENT, "unshare-net is environment");
+  check (bwrap_config_option_class ("hostname") == BWRAP_OPTION_CLASS_ENVIRONMENT, "hostname is environment");
+  check (bwrap_config_option_class ("mqueue") == BWRAP_OPTION_CLASS_ENVIRONMENT, "mqueue is environment");
   check (bwrap_config_option_class ("unshare-user-try") == BWRAP_OPTION_CLASS_PRIVILEGED, "namespace flags are privileged");
   check (bwrap_config_option_class ("bind-data") == BWRAP_OPTION_CLASS_PRIVILEGED, "descriptor options are privileged");
   check (bwrap_config_option_class ("exec-fd") == BWRAP_OPTION_CLASS_PRIVILEGED, "exec-fd is privileged");
