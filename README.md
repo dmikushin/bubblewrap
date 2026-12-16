@@ -148,6 +148,14 @@ docker pull ubuntu:24.04
 bwrap --from docker://ubuntu:24.04 -- /bin/sh -c 'cat /etc/os-release'
 ```
 
+The layers are idmapped: what the image owns as root is owned by the user who
+runs bwrap (uid and gid) inside the sandbox, so host paths can be bound
+anywhere in the image (`--bind ~/src /usr/local/src`) and the image's own tree
+can be changed, with every change going to the writable layer. Files the
+image gives to other users keep an owner the sandbox cannot map. This needs
+Linux 5.19 or later and a file system for the containerd snapshots that
+supports idmapped mounts (ext4, btrfs, xfs, among others).
+
 See [source selectors](docs/configuration.md#source-selectors) for the Docker
 requirements and writable layer settings. To keep changes for the next run:
 

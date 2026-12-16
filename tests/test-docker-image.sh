@@ -52,6 +52,45 @@ fi
 
 echo "ok - $IMAGE boots from its layers and reports the same /etc/os-release"
 
+# Mount points under the image's own root-owned directories. The layers are
+# idmapped so that the image's root is the caller in the sandbox; without
+# that, bwrap's setup could not create /usr/libexec/x ("Permission denied")
+# and no launcher could bind its runtime or a home directory into an image.
+HOSTDIR=/var/tmp/bwrap-test-binds-$$
+mkdir -p "$HOSTDIR/dir"
+echo bound > "$HOSTDIR/dir/marker"
+echo file > "$HOSTDIR/file"
+HOMEDIR=/home/$(id -un)/.claude
+expected_libexec=$(docker run --rm --entrypoint /bin/sh "$IMAGE" -c "PATH=$PATH_IN_IMAGE ls /usr/libexec")
+binds=$("$BWRAP" --from "docker://$IMAGE" \
+          --ro-bind "$HOSTDIR/dir" /usr/libexec/bwrap-test \
+          --bind "$HOSTDIR/dir" /run/bwrap-test \
+          --bind "$HOSTDIR/dir" "$HOMEDIR" \
+          --ro-bind "$HOSTDIR/file" /etc/bwrap-test-file \
+          -- /bin/sh -c "PATH=$PATH_IN_IMAGE; cat /usr/libexec/bwrap-test/marker /run/bwrap-test/marker '$HOMEDIR/marker' /etc/bwrap-test-file; echo ---; ls /usr/libexec" 2>&1 || true)
+rm -rf "$HOSTDIR"
+expected_binds=$(printf 'bound\nbound\nbound\nfile\n---\n'; printf '%s\nbwrap-test\n' "$expected_libexec" | sort)
+actual_binds=$(printf '%s\n' "$binds" | sed -n '1,5p'; printf '%s\n' "$binds" | sed '1,5d' | sort)
+if [ "$expected_binds" != "$actual_binds" ]; then
+    echo "not ok - host paths cannot be bound under the image's directories"
+    echo "expected:"; printf '%s\n' "$expected_binds"
+    echo "actual:"; printf '%s\n' "$binds"
+    exit 1
+fi
+
+echo "ok - host paths bind at /usr/libexec, /run, the home directory and /etc of the image, beside its content"
+
+# The image's root is the caller: what it owns as root belongs to the
+# caller in the sandbox, and a change to it goes to the upper layer.
+owner=$("$BWRAP" --from "docker://$IMAGE" -- /bin/sh -c "PATH=$PATH_IN_IMAGE; stat -c %u /usr && mkdir /usr/local/bwrap-test && echo created" 2>&1 || true)
+if [ "$owner" != "$(printf '%s\ncreated' "$(id -u)")" ]; then
+    echo "not ok - the image's root-owned tree is not the caller's in the sandbox"
+    echo "actual: $owner"
+    exit 1
+fi
+
+echo "ok - the image's root is the caller in the sandbox"
+
 # An image that was not pulled: its layers carry no image reference, and a
 # tag that has moved must not boot the layers of the image it used to point
 # at. Both are resolved from the diff ids of the image itself.

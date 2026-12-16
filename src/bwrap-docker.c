@@ -18,6 +18,7 @@
 #include <grp.h>
 #include <pwd.h>
 #include <poll.h>
+#include <sched.h>
 #include <signal.h>
 #include <sys/file.h>
 #include <sys/prctl.h>
@@ -673,6 +674,175 @@ broker_path (void)
 }
 
 static int
+write_file (const char *path,
+            const char *text)
+{
+  int fd = open (path, O_WRONLY | O_CLOEXEC);
+  ssize_t n;
+  int saved;
+
+  if (fd < 0)
+    return -1;
+  n = write (fd, text, strlen (text));
+  saved = errno;
+  close (fd);
+  errno = saved;
+  return n == (ssize_t) strlen (text) ? 0 : -1;
+}
+
+/* A user namespace that maps uid 0 and gid 0 to the caller's effective uid
+ * and gid, as a descriptor. The broker idmaps the image layers with it, so
+ * that what the image owns as root is owned by the caller in the sandbox:
+ * the overlay over the layers then lets the sandbox's setup create mount
+ * points under any of the image's directories, and the sandbox's processes
+ * use the image's root-owned tree as their own (writes go to the upper
+ * layer). Files the image gives to other users keep an owner the sandbox
+ * cannot map, as before.
+ *
+ * Any process may create such a namespace: it maps only its own ids. A
+ * child is needed because a namespace is named by a process, and the
+ * calling process must not change its own. */
+static int
+make_idmap_userns (char **error)
+{
+  int ready[2] = { -1, -1 };
+  int hold[2] = { -1, -1 };
+  char path[64];
+  char map[64];
+  char byte;
+  pid_t child;
+  uid_t uid = geteuid ();
+  gid_t gid = getegid ();
+  int ns = -1;
+  int status;
+
+  if (pipe2 (ready, O_CLOEXEC) != 0 || pipe2 (hold, O_CLOEXEC) != 0)
+    {
+      set_error (error, "creating a pipe failed: %s", strerror (errno));
+      goto out;
+    }
+
+  child = fork ();
+  if (child < 0)
+    {
+      set_error (error, "forking for the idmapping namespace failed: %s", strerror (errno));
+      goto out;
+    }
+
+  if (child == 0)
+    {
+      char result = unshare (CLONE_NEWUSER) == 0 ? 'y' : 'n';
+
+      close (ready[0]);
+      close (hold[1]);
+      if (write (ready[1], &result, 1) != 1)
+        _exit (1);
+      /* Lives until the parent has opened the namespace. */
+      while (read (hold[0], &byte, 1) < 0 && errno == EINTR)
+        ;
+      _exit (0);
+    }
+
+  close (ready[1]);
+  ready[1] = -1;
+  close (hold[0]);
+  hold[0] = -1;
+
+  if (read (ready[0], &byte, 1) != 1 || byte != 'y')
+    {
+      set_error (error, "creating the user namespace that idmaps the image layers failed "
+                 "(unprivileged user namespaces are needed for image roots)");
+    }
+  else
+    {
+      snprintf (path, sizeof (path), "/proc/%d/uid_map", (int) child);
+      snprintf (map, sizeof (map), "0 %u 1\n", (unsigned) uid);
+      if (write_file (path, map) != 0)
+        set_error (error, "writing %s failed: %s", path, strerror (errno));
+      else
+        {
+          snprintf (path, sizeof (path), "/proc/%d/setgroups", (int) child);
+          if (write_file (path, "deny") != 0)
+            set_error (error, "writing %s failed: %s", path, strerror (errno));
+          else
+            {
+              snprintf (path, sizeof (path), "/proc/%d/gid_map", (int) child);
+              snprintf (map, sizeof (map), "0 %u 1\n", (unsigned) gid);
+              if (write_file (path, map) != 0)
+                set_error (error, "writing %s failed: %s", path, strerror (errno));
+              else
+                {
+                  snprintf (path, sizeof (path), "/proc/%d/ns/user", (int) child);
+                  ns = open (path, O_RDONLY | O_CLOEXEC);
+                  if (ns < 0)
+                    set_error (error, "opening %s failed: %s", path, strerror (errno));
+                }
+            }
+        }
+    }
+
+  close (hold[1]);
+  hold[1] = -1;
+  while (waitpid (child, &status, 0) < 0 && errno == EINTR)
+    ;
+
+out:
+  if (ready[0] >= 0)
+    close (ready[0]);
+  if (ready[1] >= 0)
+    close (ready[1]);
+  if (hold[0] >= 0)
+    close (hold[0]);
+  if (hold[1] >= 0)
+    close (hold[1]);
+  return ns;
+}
+
+/* Gives the broker the namespace to idmap the layers with. */
+static int
+send_idmap_userns (int     connection,
+                   char  **error)
+{
+  union
+  {
+    char buf[CMSG_SPACE (sizeof (int))];
+    struct cmsghdr align;
+  } control;
+  struct msghdr message;
+  struct iovec iov;
+  struct cmsghdr *cmsg;
+  char payload[] = "userns\n";
+  int ns = make_idmap_userns (error);
+  ssize_t sent;
+  int saved;
+
+  if (ns < 0)
+    return -1;
+
+  memset (&message, 0, sizeof (message));
+  memset (&control, 0, sizeof (control));
+  iov.iov_base = payload;
+  iov.iov_len = strlen (payload);
+  message.msg_iov = &iov;
+  message.msg_iovlen = 1;
+  message.msg_control = control.buf;
+  message.msg_controllen = sizeof (control.buf);
+  cmsg = CMSG_FIRSTHDR (&message);
+  cmsg->cmsg_level = SOL_SOCKET;
+  cmsg->cmsg_type = SCM_RIGHTS;
+  cmsg->cmsg_len = CMSG_LEN (sizeof (int));
+  memcpy (CMSG_DATA (cmsg), &ns, sizeof (int));
+
+  sent = sendmsg (connection, &message, MSG_NOSIGNAL);
+  saved = errno;
+  close (ns);
+  if (sent < 0)
+    return set_error (error, "sending the idmapping namespace to the broker failed: %s",
+                      strerror (saved));
+  return 0;
+}
+
+static int
 receive_layers (int     listen_fd,
                 int     stderr_fd,
                 char  **socket_dir,
@@ -700,6 +870,7 @@ receive_layers (int     listen_fd,
   struct pollfd pfds[2];
   int ready;
   int stderr_open = stderr_fd >= 0;
+  int sent_userns;
 
   pfds[0].fd = listen_fd;
   pfds[0].events = POLLIN;
@@ -753,14 +924,21 @@ receive_layers (int     listen_fd,
   if (*socket_path != NULL)
     {
       unlink (*socket_path);
+      free (*socket_path);
       *socket_path = NULL;
     }
 
   if (*socket_dir != NULL)
     {
       rmdir (*socket_dir);
+      free (*socket_dir);
       *socket_dir = NULL;
     }
+
+  /* A failure to send is reported only if the broker has no answer of
+   * its own: an older broker sends its layers without waiting for the
+   * namespace and closes, and its answer says more than the broken pipe. */
+  sent_userns = send_idmap_userns (connection, error) == 0;
 
   memset (&message, 0, sizeof (message));
   iov.iov_base = payload;
@@ -770,16 +948,45 @@ receive_layers (int     listen_fd,
   message.msg_control = control.buf;
   message.msg_controllen = sizeof (control.buf);
 
-  if (recvmsg (connection, &message, 0) < 0)
-    {
-      int saved = errno;
+  {
+    ssize_t received = recvmsg (connection, &message, MSG_CMSG_CLOEXEC);
+    int saved = errno;
 
+    if (received < 0)
+      {
+        close (connection);
+        if (!sent_userns)
+          return -1;
+        return set_error (error, "receiving the layers failed: %s", strerror (saved));
+      }
+    payload[(size_t) received < sizeof (payload) ? (size_t) received : sizeof (payload) - 1] = '\0';
+  }
+
+  /* A broker that does not idmap the layers would boot a root whose
+   * directories the sandbox cannot add mount points to; one installed
+   * beside an older bwrap answers with a bare count. */
+  if (!sent_userns || strncmp (payload, "idmapped ", 9) != 0)
+    {
+      cmsg = CMSG_FIRSTHDR (&message);
+      if (cmsg != NULL && cmsg->cmsg_level == SOL_SOCKET && cmsg->cmsg_type == SCM_RIGHTS)
+        for (i = 0; i < (size_t) (cmsg->cmsg_len - CMSG_LEN (0)) / sizeof (int); i++)
+          {
+            int extra;
+
+            memcpy (&extra, (char *) CMSG_DATA (cmsg) + i * sizeof (int), sizeof (int));
+            close (extra);
+          }
       close (connection);
-      return set_error (error, "receiving the layers failed: %s", strerror (saved));
+      if (payload[0] == '\0')
+        return sent_userns ? set_error (error, "the broker sent no layers") : -1;
+      if (!sent_userns && strncmp (payload, "idmapped ", 9) == 0)
+        return -1;
+      return set_error (error, "the broker did not idmap the layers (it answered \"%.*s\"); "
+                        "it is older than this bwrap, install the matching bwrap-docker-broker",
+                        (int) strcspn (payload, "\n"), payload);
     }
 
-  payload[iov.iov_len < sizeof (payload) ? iov.iov_len : sizeof (payload) - 1] = '\0';
-  count = (size_t) strtoul (payload, NULL, 10);
+  count = (size_t) strtoul (payload + 9, NULL, 10);
 
   if (count == 0 || count > max_layers)
     {

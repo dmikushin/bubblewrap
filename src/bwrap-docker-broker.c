@@ -3,8 +3,10 @@
  *
  * This runs as root inside a container that has the snapshotter directory
  * mounted read-only: it reads the snapshotter metadata, opens a detached
- * mount of every layer of the image and sends those descriptors over a unix
- * socket. The caller attaches them in its own mount namespace, so nothing
+ * mount of every layer of the image, idmaps each with the user namespace
+ * the caller sends (the image's root becomes the caller) and sends those
+ * descriptors back over the unix socket. The caller attaches them in its
+ * own mount namespace, so nothing
  * here ever has to be privileged on the caller's side, and no layer is
  * copied or converted.
  *
@@ -45,6 +47,25 @@
 #ifndef OPEN_TREE_CLOEXEC
 #define OPEN_TREE_CLOEXEC O_CLOEXEC
 #endif
+
+/* mount_setattr(2) is Linux 5.12 and has no glibc wrapper; its argument is
+ * declared here rather than through <linux/mount.h>, which clashes with
+ * <sys/mount.h> on some glibc versions. */
+#ifndef SYS_mount_setattr
+#define SYS_mount_setattr 442
+#endif
+#ifndef AT_EMPTY_PATH
+#define AT_EMPTY_PATH 0x1000
+#endif
+#define BROKER_MOUNT_ATTR_IDMAP 0x00100000
+
+struct broker_mount_attr
+{
+  uint64_t attr_set;
+  uint64_t attr_clr;
+  uint64_t propagation;
+  uint64_t userns_fd;
+};
 
 #define BOLT_MAGIC 0xED0CDAEDu
 #define BRANCH_PAGE 0x01
@@ -866,7 +887,62 @@ main (int argc, char **argv)
       return 1;
     }
 
-  snprintf (payload, sizeof (payload), "%zu\n", chain_length);
+  /* The caller sends a user namespace mapping root to itself; idmapped with
+   * it, what the image owns as root is the caller's in the sandbox, so the
+   * sandbox can add mount points anywhere in the image. Only a process
+   * privileged over the layers' file system can idmap them, which the
+   * broker is and the caller is not. */
+  {
+    int userns = -1;
+    struct cmsghdr *cmsg;
+    ssize_t received;
+
+    memset (&message, 0, sizeof (message));
+    iov.iov_base = payload;
+    iov.iov_len = sizeof (payload) - 1;
+    message.msg_iov = &iov;
+    message.msg_iovlen = 1;
+    message.msg_control = control.buf;
+    message.msg_controllen = CMSG_SPACE (sizeof (int));
+
+    received = recvmsg (sock, &message, MSG_CMSG_CLOEXEC);
+    if (received < 0)
+      {
+        fprintf (stderr, "broker: receiving the idmapping namespace: %s\n", strerror (errno));
+        return 1;
+      }
+    payload[received] = '\0';
+    cmsg = CMSG_FIRSTHDR (&message);
+    if (strcmp (payload, "userns\n") != 0 || cmsg == NULL ||
+        cmsg->cmsg_level != SOL_SOCKET || cmsg->cmsg_type != SCM_RIGHTS ||
+        cmsg->cmsg_len != CMSG_LEN (sizeof (int)))
+      {
+        fprintf (stderr, "broker: the caller did not send the idmapping namespace\n");
+        return 1;
+      }
+    memcpy (&userns, CMSG_DATA (cmsg), sizeof (int));
+
+    for (i = 0; i < chain_length; i++)
+      {
+        struct broker_mount_attr attr;
+
+        memset (&attr, 0, sizeof (attr));
+        attr.attr_set = BROKER_MOUNT_ATTR_IDMAP;
+        attr.userns_fd = (uint64_t) userns;
+        if (syscall (SYS_mount_setattr, fds[i], "", AT_EMPTY_PATH, &attr, sizeof (attr)) != 0)
+          {
+            fprintf (stderr,
+                     "broker: idmapping layer %zu failed: %s; image roots need idmapped "
+                     "mounts (Linux 5.19 or later, and a file system that supports them "
+                     "for the containerd snapshots)\n",
+                     i, strerror (errno));
+            return 1;
+          }
+      }
+    close (userns);
+  }
+
+  snprintf (payload, sizeof (payload), "idmapped %zu\n", chain_length);
 
   memset (&message, 0, sizeof (message));
   iov.iov_base = payload;
