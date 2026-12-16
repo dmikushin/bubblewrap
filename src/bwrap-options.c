@@ -73,7 +73,7 @@ set_error (char       **error,
       va_end (args);
 
       if (r >= 0)
-        *error = message;
+        bwrap_error_store (error, message);
     }
 
   return -1;

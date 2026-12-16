@@ -70,13 +70,7 @@ set_error (char      **error,
   r = vasprintf (&message, format, args);
   va_end (args);
 
-  if (r < 0)
-    {
-      *error = strdup ("out of memory");
-      return -1;
-    }
-
-  *error = message;
+  bwrap_error_store (error, r < 0 ? strdup ("out of memory") : message);
   return -1;
 }
 
@@ -1673,10 +1667,7 @@ bwrap_docker_resolve_layers (const char *reference,
       if (error != NULL && *error != NULL && log_used > 0 &&
           strstr (*error, broker_log) == NULL)
         {
-          char *combined = xasprintf ("%s (the broker said: %s)", *error, broker_log);
-
-          free (*error);
-          *error = combined;
+          bwrap_error_store (error, xasprintf ("%s (the broker said: %s)", *error, broker_log));
         }
       goto out;
     }

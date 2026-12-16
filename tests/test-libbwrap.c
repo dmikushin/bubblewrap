@@ -1117,6 +1117,60 @@ test_config_document_runs (void)
   }
 }
 
+/* One error pointer passed to several failing calls - an options setter,
+ * the document parser, the builder and applying - holds the last message,
+ * and freeing it once releases everything (ASan's leak check, which the
+ * tests run under, would report the earlier messages otherwise). A call that
+ * succeeds leaves it alone. */
+static void
+test_error_pointer_is_recycled (void)
+{
+  static const char bad_document[] = "volumes: []\n";
+  static const char dangling[] = "options:\n  - size: ['4096']\n  - dir: [/d]\n";
+  const char *one[] = { "/only-one" };
+  const char *bind[] = { "/srv", "/work" };
+  bwrap_options *opts = bwrap_options_new ();
+  BwrapConfigDocument *doc = NULL;
+  char *error = NULL;
+  char *kept;
+
+  {
+    bwrap_options *scratch = bwrap_options_new ();
+
+    check (bwrap_options_next_perms (scratch, 0700, &error) == 0 && error == NULL &&
+           bwrap_options_next_perms (scratch, 0700, &error) == -1 && error != NULL,
+           "a setter fails into a fresh pointer");
+    bwrap_options_free (scratch);
+  }
+  check (bwrap_config_document_parse (bad_document, strlen (bad_document),
+                                      BWRAP_CONFIG_COMMAND_OPTIONAL, &doc, &error) == -1 &&
+         error != NULL && strstr (error, "unknown configuration key") != NULL,
+         "the parser replaces a message already in the pointer");
+
+  doc = bwrap_config_document_new ();
+  check (bwrap_config_document_add_option (doc, "bind", 1, one, &error) == -1 &&
+         error != NULL && strstr (error, "--bind takes two arguments") != NULL,
+         "the builder replaces it");
+  kept = error;
+  check (bwrap_config_document_add_option (doc, "bind", 2, bind, &error) == 0 && error == kept,
+         "a call that succeeds leaves the pointer untouched");
+  bwrap_config_document_free (doc);
+
+  check (bwrap_config_document_parse (dangling, strlen (dangling),
+                                      BWRAP_CONFIG_COMMAND_FORBIDDEN, &doc, &error) == 0,
+         "a document parses with a message still in the pointer");
+  check (doc != NULL &&
+         bwrap_options_apply_config_document (opts, doc, NULL, &error) == -1 &&
+         error != NULL && strstr (error, "3:5: --size must be followed") != NULL,
+         "applying replaces it, located");
+  check (bwrap_options_finish_config (opts, 0, NULL, &error) == -1 && error != NULL,
+         "finishing replaces it");
+
+  free (error);
+  bwrap_config_document_free (doc);
+  bwrap_options_free (opts);
+}
+
 /* A sandbox started with a liveness descriptor must be torn down as soon as
  * the last copy of the write end is closed, and must keep running while it
  * is open. */
@@ -1196,6 +1250,7 @@ main (void)
   test_all_option_arguments_have_roles ();
   test_config_documents ();
   test_config_document_runs ();
+  test_error_pointer_is_recycled ();
   test_liveness_descriptor ();
 
   printf ("1..%d\n", checks);

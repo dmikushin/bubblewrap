@@ -46,8 +46,17 @@ extern "C" {
  *
  * Every function returning int returns 0 on success and -1 on failure;
  * on failure a malloc()ed message is stored in *error (when error is
- * not NULL) and must be released with free(). Nothing in this API
- * terminates the calling process. */
+ * not NULL) and must be released with free(). A message already in
+ * *error is freed and replaced, so *error must be NULL or a message from
+ * this library on entry: a caller may pass the same pointer to several
+ * calls and free it once, but must set it back to NULL when it frees it
+ * earlier. A function that succeeds leaves *error untouched.
+ *
+ * Nothing in this API exits or signals the calling process, with one
+ * exception: when memory cannot be allocated, the library writes "Out of
+ * memory" to stderr and calls _exit(1), as the bwrap tool does. Every
+ * constructor and setter allocates, so allocation failure is never
+ * reported as an error or a NULL return. */
 typedef struct bwrap_options bwrap_options;
 
 /* Called for non-fatal diagnostics. The default handler writes

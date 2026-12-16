@@ -66,6 +66,27 @@ cmake --build _builddir
 sudo cmake --install _builddir
 ```
 
+The build needs libcap and libyaml (`yaml-0.1` in pkg-config), and
+libselinux when SELinux support is enabled.
+
+### Linking libbwrap
+
+`cmake --install` also installs `libbwrap.a`, `libbwrap.so` and
+`include/bwrap.h`, for programs that build sandboxes themselves. No
+pkg-config or CMake package file is installed, so a consumer links the
+dependencies itself:
+
+- libbwrap needs libcap and libyaml: the configuration document reader
+  (`bwrap_config_document_parse()`) is part of the library. Link
+  `libbwrap.a` with `-lcap -lyaml` (and `-lselinux` for an SELinux build);
+  `libbwrap.so` records them itself.
+- A consumer that links `libbwrap.a` into its own shared library should keep
+  libbwrap's symbols out of that library's interface with
+  `-Wl,--exclude-libs,libbwrap.a`, and, when libyaml (or libcap) is linked
+  statically too, with `-Wl,--exclude-libs,libyaml.a` (`libcap.a`) as well;
+  otherwise the shared library exports libyaml's `yaml_*` functions and
+  they interpose on any other libyaml in the process.
+
 
 ## Installing the Python bindings
 

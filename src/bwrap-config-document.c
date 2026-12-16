@@ -54,8 +54,8 @@ document_error (char       **error,
       if (vasprintf (&message, format, args) < 0)
         message = NULL;
       va_end (args);
-      free (*error);
-      *error = message;
+      if (message != NULL)
+        bwrap_error_store (error, message);
     }
   return -1;
 }
@@ -295,18 +295,13 @@ bwrap_config_document_command_args (const BwrapConfigDocument *doc)
 static int
 located (char **error, size_t line, size_t column, const char *what, size_t index)
 {
-  char *reason;
-
   if (error == NULL || *error == NULL)
     return -1;
-  reason = *error;
+  /* Storing frees the inner message, which the new one has copied. */
   if (line > 0)
-    *error = xasprintf ("%zu:%zu: %s", line, column, reason);
+    bwrap_error_store (error, xasprintf ("%zu:%zu: %s", line, column, *error));
   else if (what != NULL)
-    *error = xasprintf ("%s[%zu]: %s", what, index, reason);
-  else
-    return -1;
-  free (reason);
+    bwrap_error_store (error, xasprintf ("%s[%zu]: %s", what, index, *error));
   return -1;
 }
 

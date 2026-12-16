@@ -108,15 +108,28 @@ label_validate (UNUSED const char *label,
           int errsv = errno;
 
           if (error != NULL)
-            *error = xasprintf ("invalid label %s: %s", label, strerror (errsv));
+            bwrap_error_store (error, xasprintf ("invalid label %s: %s", label, strerror (errsv)));
           return -1;
         }
       return 0;
     }
 #endif
   if (error != NULL)
-    *error = xstrdup ("labeling not supported on this system");
+    bwrap_error_store (error, xstrdup ("labeling not supported on this system"));
   return -1;
+}
+
+void
+bwrap_error_store (char **error,
+                   char  *message)
+{
+  if (error == NULL)
+    {
+      free (message);
+      return;
+    }
+  free (*error);
+  *error = message;
 }
 
 void

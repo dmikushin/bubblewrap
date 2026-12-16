@@ -121,7 +121,7 @@ bwrap_spawn_with_liveness (bwrap_options *opts,
   if (child == -1)
     {
       if (error != NULL)
-        *error = xasprintf ("Can't fork sandbox supervisor: %s", strerror (errno));
+        bwrap_error_store (error, xasprintf ("Can't fork sandbox supervisor: %s", strerror (errno)));
       return -1;
     }
 
