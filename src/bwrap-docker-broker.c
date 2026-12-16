@@ -713,16 +713,27 @@ userns_unmapped (int userns)
 
           if (fd < 0)
             _exit (3);
-          n = read (fd, text, sizeof (text));
+          do
+            n = read (fd, text, sizeof (text));
+          while (n < 0 && errno == EINTR);
           close (fd);
-          if (n <= 0)
+          if (n < 0)
+            _exit (3);
+          if (n == 0)
             _exit ((int) i + 1);
         }
       _exit (0);
     }
 
-  while (waitpid (child, &status, 0) < 0 && errno == EINTR)
-    ;
+  for (;;)
+    {
+      pid_t reaped = waitpid (child, &status, 0);
+
+      if (reaped == child)
+        break;
+      if (reaped < 0 && errno != EINTR)
+        return "could not be checked (waitpid failed)";
+    }
   if (!WIFEXITED (status) || WEXITSTATUS (status) == 3)
     return "could not be entered to read its maps";
   if (WEXITSTATUS (status) == 1)
