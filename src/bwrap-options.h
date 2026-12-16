@@ -48,6 +48,7 @@ typedef enum {
 typedef enum {
   NO_CREATE_DEST = (1 << 0),
   ALLOW_NOTEXIST = (2 << 0),
+  SOURCE_MISSING = (1 << 2), /* set by the engine: an ALLOW_NOTEXIST source is absent */
 } SetupOpFlag;
 
 typedef struct _SetupOp SetupOp;

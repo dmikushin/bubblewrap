@@ -8,7 +8,7 @@ srcd=$(cd $(dirname "$0") && pwd)
 
 bn=$(basename "$0")
 
-echo "1..62"
+echo "1..63"
 
 # Test help
 ${BWRAP} --help > help.txt
@@ -65,6 +65,13 @@ for ALT in "" "--unshare-user-try" "--unshare-pid" "--unshare-user-try --unshare
     $RUN $ALT --dir /tmp/dir --symlink dir /tmp/link --bind /etc /tmp/link true
     echo "ok - can bind a destination over a symlink"
 done
+
+# A -try bind of a missing relative source is skipped: the source is relative
+# to the invoking directory (here without "etc"), never to the host's root.
+mkdir try-source; touch try-source/marker
+$RUN --ro-bind-try etc /tmp/x sh -c '! test -e /tmp/x'
+$RUN --ro-bind-try try-source /tmp/x test -e /tmp/x/marker
+echo "ok - a missing relative -try source binds nothing"
 
 # Test devices
 $RUN --unshare-pid --dev /dev ls -al /dev/{stdin,stdout,stderr,null,random,urandom,fd,core} >/dev/null

@@ -1184,6 +1184,9 @@ setup_newroot (bool unshare_pid,
       int source_mode = 0;
       unsigned int i;
 
+      if (op->flags & SOURCE_MISSING)
+        continue; /* A -try bind whose source does not exist */
+
       if (op->source &&
           op->type != SETUP_MAKE_SYMLINK)
         {
@@ -1531,7 +1534,14 @@ resolve_symlinks_in_ops (void)
           if (op->source == NULL)
             {
               if (op->flags & ALLOW_NOTEXIST && errno == ENOENT)
-                op->source = old_source;
+                {
+                  /* Nothing to bind, so the operation is skipped. Keeping
+                     the string would let setup resolve a relative one
+                     against the host's root (/oldroot/etc for "etc")
+                     rather than the invoking directory. */
+                  free (old_source);
+                  op->flags |= SOURCE_MISSING;
+                }
               else
                 die_with_error("Can't find source path %s", old_source);
             }
