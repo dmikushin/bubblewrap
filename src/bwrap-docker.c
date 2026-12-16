@@ -968,21 +968,22 @@ receive_layers (int     listen_fd,
     }
   close (connection);
 
-  /* A broker that does not idmap the layers would boot a root whose
-   * directories the sandbox cannot add mount points to; one installed
-   * beside an older bwrap answers with a bare count. */
-  if (strncmp (line, "idmapped ", 9) != 0)
+  /* "locked" is what this bwrap relies on: layers idmapped and read-only
+   * for good, so that no holder can write into the snapshot store. Older
+   * brokers answer with a bare count (no idmap) or "idmapped" (no lock),
+   * and their layers are refused. */
+  if (strncmp (line, "locked ", 7) != 0)
     {
       for (i = 0; i < received; i++)
         close (layer_fds[i]);
-      if (line[0] >= '0' && line[0] <= '9')
-        return set_error (error, "the broker did not idmap the layers (it answered \"%s\"); "
-                          "it is older than this bwrap, install the matching bwrap-docker-broker",
-                          line);
+      if ((line[0] >= '0' && line[0] <= '9') || strncmp (line, "idmapped ", 9) == 0)
+        return set_error (error, "the broker did not lock the layers read-only (it answered "
+                          "\"%s\"); it is older than this bwrap, install the matching "
+                          "bwrap-docker-broker", line);
       return set_error (error, "the broker answered \"%s\" instead of the layers", line);
     }
 
-  count = (size_t) strtoul (line + 9, NULL, 10);
+  count = (size_t) strtoul (line + 7, NULL, 10);
   if (!sent_userns || count == 0 || count != received)
     {
       for (i = 0; i < received; i++)

@@ -106,6 +106,11 @@ if [ -n "${BWRAP_TEST_SHIM_LIBRARY:-}" ]; then
         timeout 60 "$BWRAP" --from "docker://$IMAGE" -- /bin/true 2>&1 || true)
     took=$(( $(date +%s) - started ))
     case "$refused" in
+        *"failed: Operation not permitted"*"failed: Operation not permitted"*)
+            echo "not ok - a bwrap without a user namespace says why twice"
+            echo "actual: $refused"
+            exit 1
+            ;;
         *"creating the user namespace that idmaps the image layers failed: Operation not permitted"*) ;;
         *)
             echo "not ok - a bwrap without a user namespace does not say so"
@@ -136,6 +141,18 @@ if [ -n "${BWRAP_TEST_SHIM_LIBRARY:-}" ]; then
         exit 1
     fi
     echo "ok - a broker that gets no namespace gives up within its deadline, and is gone"
+
+    unmapped=$(BWRAP_TEST_SHIM=unmapped LD_PRELOAD="$BWRAP_TEST_SHIM_LIBRARY" \
+        timeout 60 "$BWRAP" --from "docker://$IMAGE" -- /bin/true 2>&1 || true)
+    case "$unmapped" in
+        *"the user namespace the caller sent maps no uid"*) ;;
+        *)
+            echo "not ok - a namespace that maps no uid is not named as such"
+            echo "actual: $unmapped"
+            exit 1
+            ;;
+    esac
+    echo "ok - a namespace that maps no uid is named as the cause"
 else
     echo "SKIP: BWRAP_TEST_SHIM_LIBRARY is not set, the broker conversation failures are not exercised"
 fi
@@ -176,6 +193,27 @@ if docker run --rm --entrypoint /bin/sh "$IMAGE" -c 'echo probe > /bwrap-commit-
     fi
 
     echo "ok - an image made with docker commit boots from its own layers"
+
+    # The broker runs in the image: a /bwrap-layers the image brings - here a
+    # symlink to the snapshot store - must not decide where it attaches the
+    # layers.
+    PLANTED=bwrap-test-planted-$$
+    PLANTED_TAG=bwrap-test-planted:$$
+    docker rm -f "$PLANTED" >/dev/null 2>&1 || true
+    docker run --name "$PLANTED" --entrypoint /bin/sh "$IMAGE" -c 'ln -s /snap /bwrap-layers' >/dev/null
+    timeout 120 docker commit "$PLANTED" "$PLANTED_TAG" >/dev/null
+    docker rm -f "$PLANTED" >/dev/null 2>&1 || true
+    planted=$("$BWRAP" --from "docker://$PLANTED_TAG" -- /bin/true 2>&1 || true)
+    docker rmi -f "$PLANTED_TAG" >/dev/null 2>&1 || true
+    case "$planted" in
+        *"mkdir /bwrap-layers: File exists (the image has it"*) ;;
+        *)
+            echo "not ok - an image's own /bwrap-layers is used by the broker"
+            echo "actual: $planted"
+            exit 1
+            ;;
+    esac
+    echo "ok - the broker refuses a /bwrap-layers the image brings"
 
     # A writable layer that is kept must be usable by the next sandbox.
     WDIR=/var/tmp/bwrap-test-writable-$$

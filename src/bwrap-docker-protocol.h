@@ -6,7 +6,8 @@
  *
  *   bwrap  -> broker   "userns\n" + the user namespace to idmap the layers
  *                      with, or "error <reason>\n" when there is none
- *   broker -> bwrap    "idmapped <n>\n" + n layer mounts, top-most first
+ *   broker -> bwrap    "locked <n>\n" + n layer mounts, top-most first, each
+ *                      idmapped and locked read-only (MNT_LOCK_READONLY)
  *
  * A stream socket may deliver a line in pieces, so a line is read until its
  * newline, within a deadline: neither side ever waits for the other without

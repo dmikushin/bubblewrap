@@ -35,6 +35,7 @@
 #include <sys/stat.h>
 #include <sys/mount.h>
 #include <sys/un.h>
+#include <sys/wait.h>
 #include <sys/syscall.h>
 #include <sys/ioctl.h>
 #include <sched.h>
@@ -684,6 +685,53 @@ read_meta (int   fd,
   return 0;
 }
 
+/* Why the user namespace cannot idmap the layers, or NULL: it must map a uid
+ * and a gid, and the kernel reports a namespace without them only as EINVAL
+ * from mount_setattr, the same answer as a file system without idmapped
+ * mounts. A child enters it and reads its maps. */
+static const char *
+userns_unmapped (int userns)
+{
+  pid_t child = fork ();
+  int status;
+
+  if (child < 0)
+    return "could not be checked (fork failed)";
+
+  if (child == 0)
+    {
+      static const char *const maps[] = { "/proc/self/uid_map", "/proc/self/gid_map" };
+      size_t i;
+
+      if (setns (userns, CLONE_NEWUSER) != 0)
+        _exit (3);
+      for (i = 0; i < 2; i++)
+        {
+          char text[64];
+          int fd = open (maps[i], O_RDONLY | O_CLOEXEC);
+          ssize_t n;
+
+          if (fd < 0)
+            _exit (3);
+          n = read (fd, text, sizeof (text));
+          close (fd);
+          if (n <= 0)
+            _exit ((int) i + 1);
+        }
+      _exit (0);
+    }
+
+  while (waitpid (child, &status, 0) < 0 && errno == EINTR)
+    ;
+  if (!WIFEXITED (status) || WEXITSTATUS (status) == 3)
+    return "could not be entered to read its maps";
+  if (WEXITSTATUS (status) == 1)
+    return "maps no uid (its uid_map is empty)";
+  if (WEXITSTATUS (status) == 2)
+    return "maps no gid (its gid_map is empty)";
+  return NULL;
+}
+
 int
 main (int argc, char **argv)
 {
@@ -921,7 +969,9 @@ main (int argc, char **argv)
 
     if (strncmp (line, "error ", 6) == 0)
       {
-        fprintf (stderr, "broker: the caller has no idmapping namespace: %s\n", line + 6);
+        /* The caller reports the reason itself; repeating it here would
+         * print it twice in the caller's message. */
+        fprintf (stderr, "broker: the caller sent no idmapping namespace\n");
         return 1;
       }
 
@@ -940,6 +990,16 @@ main (int argc, char **argv)
                  type < 0 ? strerror (errno) : "another kind of namespace");
         return 1;
       }
+
+    {
+      const char *missing = userns_unmapped (userns);
+
+      if (missing != NULL)
+        {
+          fprintf (stderr, "broker: the user namespace the caller sent %s\n", missing);
+          return 1;
+        }
+    }
 
     /* Idmapped with it, what the image owns as root is the caller's in
      * the sandbox, so the sandbox can add mount points anywhere in the
@@ -960,7 +1020,8 @@ main (int argc, char **argv)
             fprintf (stderr, "broker: idmapping layer %zu failed: %s%s\n", i, strerror (saved),
                      saved == ENOSYS ? " (mount_setattr needs Linux 5.12)"
                      : saved == EINVAL ? " (the file system of the containerd snapshots does "
-                                         "not support idmapped mounts, or the kernel is too old)"
+                                         "not support idmapped mounts, or the kernel is older "
+                                         "than 5.19)"
                      : "");
             return 1;
           }
@@ -975,9 +1036,15 @@ main (int argc, char **argv)
      * caller's user namespace, and cloned from there. The clones keep the
      * lock (MNT_LOCK_READONLY): nobody who receives them can clear the
      * flag, by remount or by mount_setattr. */
-    if (mkdir ("/bwrap-layers", 0700) != 0 && errno != EEXIST)
+    /* The container's root is the image's: a /bwrap-layers the image
+     * brings - a symlink to the snapshots, say - would decide where the
+     * layers are attached. The broker uses only a directory it has just
+     * created itself. */
+    if (mkdir ("/bwrap-layers", 0700) != 0)
       {
-        fprintf (stderr, "broker: mkdir /bwrap-layers: %s\n", strerror (errno));
+        fprintf (stderr, "broker: mkdir /bwrap-layers: %s%s\n", strerror (errno),
+                 errno == EEXIST ? " (the image has it; the broker does not use a path "
+                                   "the image provides)" : "");
         return 1;
       }
     if (mount ("tmpfs", "/bwrap-layers", "tmpfs", MS_NOSUID | MS_NODEV, "mode=0700") != 0 ||
@@ -1023,7 +1090,8 @@ main (int argc, char **argv)
   {
     char line[64];
 
-    snprintf (line, sizeof (line), "idmapped %zu\n", chain_length);
+    /* "locked" is the guarantee: idmapped, and read-only for good. */
+    snprintf (line, sizeof (line), "locked %zu\n", chain_length);
     if (bwrap_docker_send_line (sock, line, fds, chain_length) != 0)
       {
         fprintf (stderr, "broker: sending the layers: %s\n", strerror (errno));

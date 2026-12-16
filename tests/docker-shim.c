@@ -4,11 +4,15 @@
  *   no-userns   unshare(CLONE_NEWUSER) fails with EPERM, as on a host that
  *               forbids unprivileged user namespaces
  *   silent      the namespace is never sent, as by a bwrap older than the
- *               broker; the broker must give up on its own */
+ *               broker; the broker must give up on its own
+ *   unmapped    the namespace's uid map is never written, so the broker
+ *               gets a namespace that maps no uid */
 
 #define _GNU_SOURCE
 
 #include <dlfcn.h>
+#include <fcntl.h>
+#include <stdarg.h>
 #include <errno.h>
 #include <sched.h>
 #include <stdlib.h>
@@ -52,4 +56,28 @@ sendmsg (int                  sock,
   if (real == NULL)
     real = (ssize_t (*) (int, const struct msghdr *, int)) dlsym (RTLD_NEXT, "sendmsg");
   return real (sock, message, flags);
+}
+
+int
+open (const char *path,
+      int         flags,
+      ...)
+{
+  static int (*real) (const char *, int, ...);
+  size_t length = strlen (path);
+  mode_t mode = 0;
+
+  if (flags & O_CREAT)
+    {
+      va_list args;
+
+      va_start (args, flags);
+      mode = va_arg (args, mode_t);
+      va_end (args);
+    }
+  if (real == NULL)
+    real = (int (*) (const char *, int, ...)) dlsym (RTLD_NEXT, "open");
+  if (shim_is ("unmapped") && length > 8 && strcmp (path + length - 8, "/uid_map") == 0)
+    return real ("/dev/null", O_WRONLY | O_CLOEXEC);
+  return real (path, flags, mode);
 }
