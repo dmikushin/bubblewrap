@@ -71,6 +71,7 @@ BWRAP_OPTION(WRITABLE, "--writable", 1, "DIR", "HOST_PATH", SOURCE, "Use an abso
 
 /* Structured field ID, spelling, type, reference description. */
 BWRAP_FIELD(FROM, "from", "string", "Optional source selector corresponding to --from. Omission selects host at application time.")
+BWRAP_FIELD(NAME, "name", "string", "Optional display name of the sandbox. A launcher may use it to label the sandbox; setup ignores it.")
 BWRAP_FIELD(WRITABLE, "writable", "string", "Optional absolute host path corresponding to --writable. Valid only with a Docker image source.")
 BWRAP_FIELD(OPTIONS, "options", "sequence of one-entry mappings", "Optional ordered operations. Each key is the CLI option name without leading dashes and each value is a sequence of arguments. Use an empty sequence for a flag. Omission supplies no operations.")
 BWRAP_FIELD(COMMAND, "command", "sequence of strings", "Nonempty literal argument vector, including the executable. Required for launch; optional in the Python parse-only API.")

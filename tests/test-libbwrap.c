@@ -871,13 +871,14 @@ test_config_documents (void)
 {
   static const char yaml[] =
     "from: host\n"
+    "name: test-sandbox\n"
     "options:\n"
     "  - ro-bind: [/usr, /usr]\n"
     "  - setenv: [GREETING, 'hello world']\n"
     "  - unshare-pid: []\n"
     "command: [/bin/sh, -c, 'echo $GREETING']\n";
   static const char json[] =
-    "{\"from\": \"docker://ubuntu:24.04\", \"writable\": \"/var/tmp/layer\","
+    "{\"name\": \"image-sandbox\", \"from\": \"docker://ubuntu:24.04\", \"writable\": \"/var/tmp/layer\","
     " \"options\": [{\"bind\": [\"/srv\", \"/work\"]}, {\"chdir\": [\"/work\"]}]}";
   static const char *const ro_bind_args[] = { "/usr", "/usr", NULL };
   static const char *const setenv_args[] = { "GREETING", "hello world", NULL };
@@ -894,6 +895,7 @@ test_config_documents (void)
     {
       check (strcmp (bwrap_config_document_from (doc), "host") == 0, "the source is kept");
       check (bwrap_config_document_writable (doc) == NULL, "an absent writable layer is NULL");
+      check (strcmp (bwrap_config_document_name (doc), "test-sandbox") == 0, "the name is kept");
       check (bwrap_config_document_n_options (doc) == 3, "every option is kept");
       check (strcmp (bwrap_config_document_option_name (doc, 0), "ro-bind") == 0 &&
              bwrap_config_document_option_n_args (doc, 0) == 2 &&
@@ -924,8 +926,9 @@ test_config_documents (void)
   if (doc != NULL)
     {
       check (strcmp (bwrap_config_document_from (doc), "docker://ubuntu:24.04") == 0 &&
-             strcmp (bwrap_config_document_writable (doc), "/var/tmp/layer") == 0,
-             "a Docker source and its writable layer are kept, not resolved");
+             strcmp (bwrap_config_document_writable (doc), "/var/tmp/layer") == 0 &&
+             strcmp (bwrap_config_document_name (doc), "image-sandbox") == 0,
+             "a Docker source, its writable layer and name are kept, not resolved");
       check (bwrap_config_document_n_options (doc) == 2 &&
              args_equal (bwrap_config_document_option_args (doc, 0), bind_args),
              "the JSON options are kept in order");
@@ -1016,8 +1019,10 @@ test_config_documents (void)
     free (error);
     error = NULL;
     check (bwrap_config_document_set_from (doc, "host", &error) == 0 &&
+           bwrap_config_document_set_name (doc, "built", &error) == 0 &&
+           bwrap_config_document_set_name (doc, "again", &error) == -1 &&
            bwrap_config_document_set_from (doc, "host", &error) == -1,
-           "a built document refuses a second source");
+           "a built document refuses a second source and a second name");
     free (error);
     error = NULL;
     check (bwrap_config_document_finish (doc, BWRAP_CONFIG_COMMAND_REQUIRED, &error) == -1,

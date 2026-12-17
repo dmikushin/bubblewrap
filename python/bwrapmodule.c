@@ -1988,7 +1988,7 @@ static BwrapConfigDocument *
 decode_config (PyObject *mapping, unsigned flags)
 {
   PyObject *items = NULL, *options = NULL, *command = NULL;
-  PyObject *from = NULL, *writable = NULL;
+  PyObject *from = NULL, *writable = NULL, *sandbox_name = NULL;
   PyObject *entries = NULL, *operation = NULL, *keep = NULL;
   BwrapConfigDocument *doc = NULL, *result = NULL;
   const char *text = NULL;
@@ -2026,6 +2026,7 @@ decode_config (PyObject *mapping, unsigned flags)
           case BWRAP_CONFIG_FIELD_COMMAND: field = &command; break;
           case BWRAP_CONFIG_FIELD_FROM: field = &from; break;
           case BWRAP_CONFIG_FIELD_WRITABLE: field = &writable; break;
+          case BWRAP_CONFIG_FIELD_NAME: field = &sandbox_name; break;
           case BWRAP_CONFIG_FIELD_UNKNOWN: break;
           }
 
@@ -2130,6 +2131,14 @@ decode_config (PyObject *mapping, unsigned flags)
       PyErr_SetString (PyExc_ValueError, error != NULL ? error : "invalid sandbox source");
       goto out;
     }
+  text = NULL;
+  if (config_source_string (sandbox_name, "name", &text) != 0)
+    goto out;
+  if (text != NULL && bwrap_config_document_set_name (doc, text, &error) != 0)
+    {
+      PyErr_SetString (PyExc_ValueError, error != NULL ? error : "invalid sandbox name");
+      goto out;
+    }
 
   if (bwrap_config_document_finish (doc, flags, &error) != 0)
     {
@@ -2203,6 +2212,11 @@ document_mapping (const BwrapConfigDocument *doc)
   if ((bwrap_config_document_writable (doc) != NULL &&
        ((value = PyUnicode_FromString (bwrap_config_document_writable (doc))) == NULL ||
         PyDict_SetItemString (result, "writable", value) != 0)))
+    goto fail;
+  Py_CLEAR (value);
+  if ((bwrap_config_document_name (doc) != NULL &&
+       ((value = PyUnicode_FromString (bwrap_config_document_name (doc))) == NULL ||
+        PyDict_SetItemString (result, "name", value) != 0)))
     goto fail;
   Py_CLEAR (value);
   if (PyDict_SetItemString (result, "options", options) != 0)

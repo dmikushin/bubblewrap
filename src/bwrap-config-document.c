@@ -31,6 +31,7 @@ struct BwrapConfigDocument
 {
   char            *from;
   char            *writable;
+  char            *name;
   ConfigOperation *options;
   size_t           n_options;
   char           **command;  /* NULL-terminated, or NULL when absent */
@@ -105,11 +106,12 @@ bwrap_config_document_free (BwrapConfigDocument *doc)
   free_args (doc->command);
   free (doc->from);
   free (doc->writable);
+  free (doc->name);
   free (doc);
 }
 
 static int
-set_source_field (char **slot, const char *key, const char *value, char **error)
+set_scalar_field (char **slot, const char *key, const char *value, char **error)
 {
   if (*slot != NULL)
     return document_error (error, "duplicate '%s' key", key);
@@ -124,7 +126,7 @@ bwrap_config_document_set_from (BwrapConfigDocument *doc,
                                 const char          *from,
                                 char               **error)
 {
-  return set_source_field (&doc->from, "from", from, error);
+  return set_scalar_field (&doc->from, "from", from, error);
 }
 
 int
@@ -132,7 +134,15 @@ bwrap_config_document_set_writable (BwrapConfigDocument *doc,
                                     const char          *writable,
                                     char               **error)
 {
-  return set_source_field (&doc->writable, "writable", writable, error);
+  return set_scalar_field (&doc->writable, "writable", writable, error);
+}
+
+int
+bwrap_config_document_set_name (BwrapConfigDocument *doc,
+                                const char          *name,
+                                char               **error)
+{
+  return set_scalar_field (&doc->name, "name", name, error);
 }
 
 static int
@@ -156,7 +166,8 @@ add_option_at (BwrapConfigDocument *doc,
     {
     case BWRAP_CONFIG_FIELD_FROM:
     case BWRAP_CONFIG_FIELD_WRITABLE:
-      return document_error (error, "Unknown option --%s: 'from' and 'writable' must be top-level keys", name);
+    case BWRAP_CONFIG_FIELD_NAME:
+      return document_error (error, "Unknown option --%s: 'from', 'writable' and 'name' must be top-level keys", name);
     case BWRAP_CONFIG_FIELD_OPTIONS:
     case BWRAP_CONFIG_FIELD_COMMAND:
     case BWRAP_CONFIG_FIELD_UNKNOWN:
@@ -243,6 +254,12 @@ const char *
 bwrap_config_document_writable (const BwrapConfigDocument *doc)
 {
   return doc->writable;
+}
+
+const char *
+bwrap_config_document_name (const BwrapConfigDocument *doc)
+{
+  return doc->name;
 }
 
 size_t
@@ -484,11 +501,14 @@ static int
 read_scalar_field (ConfigReader *reader, BwrapConfigDocument *doc, BwrapConfigField field)
 {
   yaml_mark_t mark = reader->event.start_mark;
-  const char *key = field == BWRAP_CONFIG_FIELD_FROM ? "from" : "writable";
+  const char *key = field == BWRAP_CONFIG_FIELD_FROM ? "from"
+                    : field == BWRAP_CONFIG_FIELD_WRITABLE ? "writable" : "name";
+  char **slot = field == BWRAP_CONFIG_FIELD_FROM ? &doc->from
+                : field == BWRAP_CONFIG_FIELD_WRITABLE ? &doc->writable : &doc->name;
   cleanup_free char *reason = NULL;
   int status;
 
-  if ((field == BWRAP_CONFIG_FIELD_FROM ? doc->from : doc->writable) != NULL)
+  if (*slot != NULL)
     {
       reason = xasprintf ("duplicate '%s' key", key);
       return reader_error (reader, mark, reason);
@@ -502,7 +522,9 @@ read_scalar_field (ConfigReader *reader, BwrapConfigDocument *doc, BwrapConfigFi
     }
   status = field == BWRAP_CONFIG_FIELD_FROM
     ? bwrap_config_document_set_from (doc, (const char *) reader->event.data.scalar.value, reader->error)
-    : bwrap_config_document_set_writable (doc, (const char *) reader->event.data.scalar.value, reader->error);
+    : field == BWRAP_CONFIG_FIELD_WRITABLE
+      ? bwrap_config_document_set_writable (doc, (const char *) reader->event.data.scalar.value, reader->error)
+      : bwrap_config_document_set_name (doc, (const char *) reader->event.data.scalar.value, reader->error);
   return status != 0 ? reader_refused (reader, mark) : 0;
 }
 
@@ -563,6 +585,7 @@ read_document (ConfigReader *reader, BwrapConfigDocument *doc, unsigned flags)
 
         case BWRAP_CONFIG_FIELD_FROM:
         case BWRAP_CONFIG_FIELD_WRITABLE:
+        case BWRAP_CONFIG_FIELD_NAME:
           if (read_scalar_field (reader, doc, field) != 0)
             return -1;
           break;

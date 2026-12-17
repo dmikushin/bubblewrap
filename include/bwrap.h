@@ -137,6 +137,7 @@ typedef enum
   BWRAP_CONFIG_FIELD_UNKNOWN = 0,
   BWRAP_CONFIG_FIELD_FROM,
   BWRAP_CONFIG_FIELD_WRITABLE,
+  BWRAP_CONFIG_FIELD_NAME,
   BWRAP_CONFIG_FIELD_OPTIONS,
   BWRAP_CONFIG_FIELD_COMMAND,
 } BwrapConfigField;
@@ -317,6 +318,9 @@ BWRAP_API int bwrap_config_document_set_from (BwrapConfigDocument *doc,
 BWRAP_API int bwrap_config_document_set_writable (BwrapConfigDocument *doc,
                                                   const char          *writable,
                                                   char               **error);
+BWRAP_API int bwrap_config_document_set_name (BwrapConfigDocument *doc,
+                                              const char          *name,
+                                              char               **error);
 BWRAP_API int bwrap_config_document_add_option (BwrapConfigDocument *doc,
                                                 const char          *name,
                                                 int                  argc,
@@ -335,6 +339,7 @@ BWRAP_API void bwrap_config_document_free (BwrapConfigDocument *doc);
  * from 0 to n_options - 1, and argument vectors are NULL-terminated. */
 BWRAP_API const char *bwrap_config_document_from (const BwrapConfigDocument *doc);
 BWRAP_API const char *bwrap_config_document_writable (const BwrapConfigDocument *doc);
+BWRAP_API const char *bwrap_config_document_name (const BwrapConfigDocument *doc);
 BWRAP_API size_t bwrap_config_document_n_options (const BwrapConfigDocument *doc);
 BWRAP_API const char *bwrap_config_document_option_name (const BwrapConfigDocument *doc,
                                                          size_t                     index);

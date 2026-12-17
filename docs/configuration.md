@@ -27,6 +27,7 @@ long option name without `--` and the value is its exact argument vector
 are top-level fields, not operations. CLI options and a YAML file are separate
 invocation forms; use `bwrap -- ./program.yml` to run a file with a YAML suffix.
 - `from` (string): Optional source selector corresponding to --from. Omission selects host at application time.
+- `name` (string): Optional display name of the sandbox. A launcher may use it to label the sandbox; setup ignores it.
 - `writable` (string): Optional absolute host path corresponding to --writable. Valid only with a Docker image source.
 - `options` (sequence of one-entry mappings): Optional ordered operations. Each key is the CLI option name without leading dashes and each value is a sequence of arguments. Use an empty sequence for a flag. Omission supplies no operations.
 - `command` (sequence of strings): Nonempty literal argument vector, including the executable. Required for launch; optional in the Python parse-only API.
